@@ -1,4 +1,8 @@
 __pycache__/
-data/
 raw/
-runs/
+data/
+data_val400/
+data_full/
+*.pt
+scripts/
+experiments/

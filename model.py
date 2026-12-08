@@ -4,18 +4,60 @@ from pytorch_wavelets import DWTForward, DWTInverse
 
 WAVE, MODE = "db4", "periodization"   # 'periodization' mantém exatamente H/2 x W/2
 
+# Todos os argumentos novos têm default = comportamento original, então checkpoints antigos
+# continuam carregando e sanity.py / bench.py funcionam sem mudança.
 
-class ConvBlock(nn.Sequential):            # Conv3x3-ReLU-Conv3x3-ReLU (como no artigo)
-    def __init__(self, cin, cout):
-        super().__init__(nn.Conv2d(cin, cout, 3, padding=1), nn.ReLU(inplace=True),
-                         nn.Conv2d(cout, cout, 3, padding=1), nn.ReLU(inplace=True))
 
+class ConvBlock(nn.Sequential):            # Conv3x3-[BN]-ReLU-Conv3x3-[BN]-ReLU
+    def __init__(self, cin, cout, bn=False):
+        layers = []
+        for a, b in ((cin, cout), (cout, cout)):
+            layers.append(nn.Conv2d(a, b, 3, padding=1, bias=not bn))
+            if bn:
+                layers.append(nn.BatchNorm2d(b))
+            layers.append(nn.ReLU(inplace=True))
+        super().__init__(*layers)
+
+USE_COMPILE = True    # compila só as bases B-spline; cai p/ eager sozinho se o compile falhar
+
+def _bases(x, g, order: int, h: float):
+    x = x.unsqueeze(-1)
+    b = ((x >= g[:, :-1]) & (x < g[:, 1:])).to(x.dtype)
+    for k in range(1, order + 1):
+        b = ((x - g[:, :-(k + 1)]) * b[:, :, :-1]
+             + (g[:, k + 1:] - x) * b[:, :, 1:]) * (1.0 / (h * k))
+    return b
+
+def _bases_cubic(x, g0: float, n: int, h: float):
+    # B-spline cúbica cardinal em forma fechada (grid uniforme): sem fatiamentos, backward barato.
+    # Base j tem suporte [g_j, g_{j+4}]; r = |s - 2| com s = (x - g_0)/h - j.
+    s = (x.unsqueeze(-1) - g0) / h - torch.arange(n, device=x.device, dtype=x.dtype)
+    r = (s - 2).abs()
+    inner = (4 - 6 * r * r + 3 * r * r * r) / 6
+    outer = (2 - r).clamp(min=0) ** 3 / 6
+    return torch.where(r < 1, inner, outer)
+
+_cubic_compiled = torch.compile(_bases_cubic, dynamic=True) if USE_COMPILE else None
+
+def _cubic(x, g0: float, n: int, h: float):
+    global _cubic_compiled
+    if _cubic_compiled is not None:
+        try:
+            return _cubic_compiled(x, g0, n, h)
+        except Exception as e:          # ex.: falta de Python.h/gcc para o Triton -> cai p/ eager
+            print(f"[model] torch.compile falhou ({type(e).__name__}); usando versão sem compilar")
+            _cubic_compiled = None
+    return _bases_cubic(x, g0, n, h)
+
+_bases_fast = _bases
 
 class KANLinear(nn.Module):                # camada KAN com B-splines (estilo efficient-kan)
     def __init__(self, cin, cout, grid_size=5, order=3, grid_range=(-1.0, 1.0)):
         super().__init__()
         self.cin, self.cout, self.order = cin, cout, order
         h = (grid_range[1] - grid_range[0]) / grid_size
+        self.h = h
+        self.g0 = grid_range[0] - order * h
         grid = torch.arange(-order, grid_size + order + 1) * h + grid_range[0]
         self.register_buffer("grid", grid.expand(cin, -1).contiguous())
         self.base_weight = nn.Parameter(torch.empty(cout, cin))
@@ -24,12 +66,9 @@ class KANLinear(nn.Module):                # camada KAN com B-splines (estilo ef
         nn.init.normal_(self.spline_weight, std=0.1)
 
     def b_splines(self, x):                # x: (N, cin) -> (N, cin, grid_size+order)
-        g, x = self.grid, x.unsqueeze(-1)
-        b = ((x >= g[:, :-1]) & (x < g[:, 1:])).to(x.dtype)
-        for k in range(1, self.order + 1):
-            b = (x - g[:, :-(k + 1)]) / (g[:, k:-1] - g[:, :-(k + 1)]) * b[:, :, :-1] \
-              + (g[:, k + 1:] - x) / (g[:, k + 1:] - g[:, 1:-k]) * b[:, :, 1:]
-        return b
+        if self.order == 3:
+            return _cubic(x, self.g0, self.grid.shape[1] - 4, self.h)
+        return _bases_fast(x, self.grid, self.order, self.h)
 
     def forward(self, x):
         base = F.linear(F.silu(x), self.base_weight)
@@ -38,10 +77,10 @@ class KANLinear(nn.Module):                # camada KAN com B-splines (estilo ef
 
 
 class KANBlock(nn.Module):                 # tokenização -> KAN -> DwConv -> LayerNorm (+ residual)
-    def __init__(self, dim):
+    def __init__(self, dim, grid_size=5, grid_range=(-1.0, 1.0)):
         super().__init__()
-        self.norm1 = nn.LayerNorm(dim)     # mantém a entrada da KAN perto do range do grid
-        self.kan = KANLinear(dim, dim)
+        self.norm1 = nn.LayerNorm(dim)     # entrada da KAN ~ N(0,1): o grid precisa cobrir ~[-2, 2]
+        self.kan = KANLinear(dim, dim, grid_size=grid_size, grid_range=grid_range)
         self.dw = nn.Conv2d(dim, dim, 3, padding=1, groups=dim)
         self.norm2 = nn.LayerNorm(dim)
 
@@ -54,26 +93,58 @@ class KANBlock(nn.Module):                 # tokenização -> KAN -> DwConv -> L
         return x + y
 
 
-class ConvMixBlock(nn.Module):             # substituto do KANBlock nas ablações sem KAN
-    def __init__(self, dim):
+class ConvMixBlock(nn.Module):             # substituto do KANBlock nas ablações sem KAN (MLP+GELU pareado)
+    def __init__(self, dim, grid_size=5, order=3):
         super().__init__()
+        # KANBlock: KAN (1 + grid_size + order)·d² + norms 4d + dw 10d
+        # aqui:     dw 10d + 2·d·hidden + hidden + d  -> resolve hidden p/ igualar
+        n_kan = (1 + grid_size + order) * dim * dim + 14 * dim
+        hidden = round((n_kan - 11 * dim) / (2 * dim + 1))
         self.f = nn.Sequential(nn.Conv2d(dim, dim, 3, padding=1, groups=dim),
-                               nn.Conv2d(dim, dim, 1), nn.GELU(), nn.Conv2d(dim, dim, 1))
+                               nn.Conv2d(dim, hidden, 1), nn.GELU(), nn.Conv2d(hidden, dim, 1))
     def forward(self, x):
         return x + self.f(x)
 
 
-def blocks(dim, depth, use_kan):
-    return nn.Sequential(*[(KANBlock if use_kan else ConvMixBlock)(dim) for _ in range(depth)])
+def blocks(dim, depth, use_kan, grid_size=5, grid_range=(-1.0, 1.0)):
+    if use_kan:
+        return nn.Sequential(*[KANBlock(dim, grid_size, grid_range) for _ in range(depth)])
+    return nn.Sequential(*[ConvMixBlock(dim, grid_size) for _ in range(depth)])   # mesmo nº de params
+
+
+class GlobalAttnBlock(nn.Module):
+    """Self-attention global (pre-norm) + MLP sobre todos os tokens do mapa.
+    No gargalo H/16 (16x16 = 256 tokens p/ entrada 256) o custo é desprezível e cada posição passa a
+    enxergar a imagem inteira, que é o que falta para lesões grandes / encostando na borda.
+    Posição: conv depthwise 3x3 (CPE), sem tamanho fixo de entrada.
+    As projeções de saída começam em zero, então o bloco começa como identidade."""
+    def __init__(self, dim, heads=8, mlp_ratio=2):
+        super().__init__()
+        self.pos = nn.Conv2d(dim, dim, 3, padding=1, groups=dim)
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(dim, heads, batch_first=True)
+        self.norm2 = nn.LayerNorm(dim)
+        self.mlp = nn.Sequential(nn.Linear(dim, mlp_ratio * dim), nn.GELU(), nn.Linear(mlp_ratio * dim, dim))
+        for lin in (self.attn.out_proj, self.mlp[-1]):
+            nn.init.zeros_(lin.weight); nn.init.zeros_(lin.bias)
+
+    def forward(self, x):
+        B, C, H, W = x.shape
+        x = x + self.pos(x)
+        t = x.flatten(2).transpose(1, 2)
+        h = self.norm1(t)
+        t = t + self.attn(h, h, h, need_weights=False)[0]
+        t = t + self.mlp(self.norm2(t))
+        return t.transpose(1, 2).reshape(B, C, H, W)
 
 
 class WPatchEmbed(nn.Module):              # Conv3x3 -> DWT -> concat(4 sub-bandas) -> 1x1 -> LayerNorm
-    def __init__(self, cin, cout, use_wavelet=True):
+    def __init__(self, cin, cout, use_wavelet=True, wave=WAVE):
         super().__init__()
         self.use_wavelet = use_wavelet
         self.conv = nn.Conv2d(cin, cout, 3, padding=1)
         if use_wavelet:
-            self.dwt = DWTForward(J=1, wave=WAVE, mode=MODE)
+            self.dwt = DWTForward(J=1, wave=wave, mode=MODE)
             self.proj = nn.Conv2d(4 * cout, cout, 1)
         else:
             self.down = nn.Conv2d(cout, cout, 2, stride=2)     # downsample sem wavelet
@@ -92,12 +163,12 @@ class WPatchEmbed(nn.Module):              # Conv3x3 -> DWT -> concat(4 sub-band
 
 
 class ConvIWT(nn.Module):                  # Conv 2x2 -> separa 4 sub-bandas -> IWT (dobra a resolução)
-    def __init__(self, cin, cout, use_wavelet=True):
+    def __init__(self, cin, cout, use_wavelet=True, wave=WAVE):
         super().__init__()
         self.use_wavelet = use_wavelet
         if use_wavelet:
             self.conv = nn.Conv2d(cin, 4 * cout, 2, padding="same")
-            self.iwt = DWTInverse(wave=WAVE, mode=MODE)
+            self.iwt = DWTInverse(wave=wave, mode=MODE)
         else:
             self.up = nn.ConvTranspose2d(cin, cout, 2, stride=2)
 
@@ -109,56 +180,73 @@ class ConvIWT(nn.Module):                  # Conv 2x2 -> separa 4 sub-bandas -> 
 
 
 class WKANDown(nn.Module):
-    def __init__(self, cin, cout, depth, use_wavelet, use_kan):
+    def __init__(self, cin, cout, depth, use_wavelet, use_kan, wave=WAVE, **kan):
         super().__init__()
-        self.embed = WPatchEmbed(cin, cout, use_wavelet)
-        self.blocks = blocks(cout, depth, use_kan)
+        self.embed = WPatchEmbed(cin, cout, use_wavelet, wave)
+        self.blocks = blocks(cout, depth, use_kan, **kan)
     def forward(self, x):
         return self.blocks(self.embed(x))
 
 
 class WKANUp(nn.Module):
-    def __init__(self, cin, cout, skip, depth, use_wavelet, use_kan):
+    def __init__(self, cin, cout, skip, depth, use_wavelet, use_kan, wave=WAVE, **kan):
         super().__init__()
-        self.up = ConvIWT(cin, cout, use_wavelet)
+        self.up = ConvIWT(cin, cout, use_wavelet, wave)
         self.fuse = nn.Conv2d(cout + skip, cout, 1)
-        self.blocks = blocks(cout, depth, use_kan)
+        self.blocks = blocks(cout, depth, use_kan, **kan)
     def forward(self, x, skip):
         return self.blocks(self.fuse(torch.cat([self.up(x), skip], 1)))
 
 
 class UpBlock(nn.Module):                  # ConvTranspose -> concat skip -> ConvBlock
-    def __init__(self, cin, cout, skip):
+    def __init__(self, cin, cout, skip, bn=False):
         super().__init__()
         self.up = nn.ConvTranspose2d(cin, cout, 2, stride=2)
-        self.conv = ConvBlock(cout + skip, cout)
+        self.conv = ConvBlock(cout + skip, cout, bn)
     def forward(self, x, skip):
         return self.conv(torch.cat([self.up(x), skip], 1))
 
 
 class WKANUNet(nn.Module):
-    def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True):
+    def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
+                 grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE):
         super().__init__()
+        kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
-        self.enc1 = ConvBlock(in_ch, C)                # H,    C
-        self.enc2 = ConvBlock(C, C)                    # H/2,  C
-        self.enc3 = ConvBlock(C, 2 * C)                # H/4,  2C
-        self.down1 = WKANDown(2 * C, 4 * C, 2, use_wavelet, use_kan)     # H/8,  4C
-        self.down2 = WKANDown(4 * C, 8 * C, 2, use_wavelet, use_kan)     # H/16, 8C
-        self.up1 = WKANUp(8 * C, 4 * C, 4 * C, 1, use_wavelet, use_kan)  # H/8,  4C
-        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C)       # H/4
-        self.dec2 = UpBlock(2 * C, C, C)               # H/2
-        self.dec1 = UpBlock(C, C, C)                   # H
-        self.head = nn.Conv2d(C, out_ch, 1)            # logits (sem sigmoid)
+        self.enc1 = ConvBlock(in_ch, C, bn)                # H,    C
+        self.enc2 = ConvBlock(C, C, bn)                    # H/2,  C
+        self.enc3 = ConvBlock(C, 2 * C, bn)                # H/4,  2C
+        self.down1 = WKANDown(2 * C, 4 * C, 2, use_wavelet, use_kan, wave, **kan)     # H/8,  4C
+        self.down2 = WKANDown(4 * C, 8 * C, 2, use_wavelet, use_kan, wave, **kan)     # H/16, 8C
+        self.attn = (nn.Sequential(*[GlobalAttnBlock(8 * C) for _ in range(attn_depth)])
+                     if attn_depth > 0 else nn.Identity())                            # contexto global
+        self.up1 = WKANUp(8 * C, 4 * C, 4 * C, 1, use_wavelet, use_kan, wave, **kan)  # H/8,  4C
+        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn)       # H/4
+        self.dec2 = UpBlock(2 * C, C, C, bn)               # H/2
+        self.dec1 = UpBlock(C, C, C, bn)                   # H
+        self.head = nn.Conv2d(C, out_ch, 1)                # logits (sem sigmoid)
 
     def forward(self, x):
         x1 = self.enc1(x)
         x2 = self.enc2(self.pool(x1))
         x3 = self.enc3(self.pool(x2))
         x4 = self.down1(x3)
-        x5 = self.down2(x4)
+        x5 = self.attn(self.down2(x4))
         d = self.up1(x5, x4)
         d = self.dec3(d, x3)
         d = self.dec2(d, x2)
         d = self.dec1(d, x1)
         return self.head(d)
+
+
+VARIANTS = {"unet": (False, False), "kanunet": (False, True),
+            "wunet": (True, False), "wkanunet": (True, True)}   # (use_wavelet, use_kan)
+
+
+def build_model(cfg):
+    """Constrói o modelo a partir do config.json salvo pelo train.py (ou de um dict equivalente)."""
+    w, k = VARIANTS[cfg["variant"]]
+    g = cfg.get("grid_range", 1.0)
+    return WKANUNet(3, 1, cfg.get("C", 32), use_wavelet=w, use_kan=k,
+                    grid_size=cfg.get("grid_size", 5), grid_range=(-g, g),
+                    bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE))
