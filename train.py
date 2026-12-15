@@ -2,7 +2,7 @@ import argparse, copy, json, random, time
 from pathlib import Path
 import numpy as np, torch, torch.nn.functional as F
 from torch.utils.data import DataLoader
-from dataset import ISICDataset
+from dataset import ISICDataset, ISICDatasetMLU
 from model import VARIANTS, build_model
 
 THRS = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6]
@@ -45,7 +45,7 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument("--data", default="data"); a.add_argument("--variant", default="wkanunet", choices=VARIANTS)
     a.add_argument("--seed", type=int, default=0); a.add_argument("--epochs", type=int, default=150)
-    a.add_argument("--bs", type=int, default=16); a.add_argument("--lr", type=float, default=3e-4)
+    a.add_argument("--bs", type=int, default=32); a.add_argument("--lr", type=float, default=3e-4)
     a.add_argument("--C", type=int, default=32); a.add_argument("--patience", type=int, default=30)
     a.add_argument("--out", default="runs")
     a.add_argument("--tag", default="", help="sufixo do nome da pasta, p/ não sobrescrever runs anteriores")
@@ -54,6 +54,7 @@ def main():
     a.add_argument("--grid-size", type=int, default=5)
     a.add_argument("--bn", action="store_true", help="BatchNorm nos ConvBlocks")
     a.add_argument("--attn", type=int, default=0, help="nº de blocos de self-attention no gargalo")
+    a.add_argument("--cga", action="store_true", help="Cross-Gated Attention (sem Mamba) nos skips H/8, H/4, H/2")
     a.add_argument("--wave", default="db4")
     a.add_argument("--loss", default="bce_dice", choices=["bce_dice", "bce_tversky"])
     a.add_argument("--ema", type=float, default=0.0, help="decay do EMA dos pesos (ex.: 0.999); 0 = desliga")
@@ -61,7 +62,11 @@ def main():
     a.add_argument("--strong-color", action="store_true")
     a.add_argument("--no-val", action="store_true",
                    help="retreino final: sem validação, treina todas as --epochs, usa os pesos finais e limiar 0.5")
+    a.add_argument("--protocol", default="ours", choices=["ours", "mlu"],
+                   help="mlu = receita/avaliação idênticas ao MambaLiteUNet (ver train_mlu)")
     a = a.parse_args()
+    if a.protocol == "mlu":
+        return train_mlu(a)
 
     seed_all(a.seed)
     dev = "cuda"
@@ -128,6 +133,64 @@ def main():
     res = dict(variant=a.variant, tag=a.tag, seed=a.seed, params_M=n_params, val_dice=best,
                test_dice=test[0.5][0], test_iou=test[0.5][1],
                thr=thr, test_dice_thr=test[thr][0], test_iou_thr=test[thr][1])
+    json.dump(res, open(out / "result.json", "w")); print(res)
+
+@torch.no_grad()
+def global_metrics(model, loader, dev, thr=0.5):
+    """Igual ao engine.py do MambaLiteUNet/VM-UNet: matriz de confusão somando TODOS os pixels do
+    teste (pred >= thr, gt >= 0.5), a 256x256. Também devolve Dice/IoU médios por imagem."""
+    model.eval(); TP = FP = FN = TN = 0; D, I = [], []
+    for x, y in loader:
+        x, y = x.to(dev), y.to(dev)
+        p = (torch.sigmoid(model(x)) >= thr).float(); g = (y >= 0.5).float()
+        tp = (p * g).sum((1, 2, 3)); fp = (p * (1 - g)).sum((1, 2, 3)); fn = ((1 - p) * g).sum((1, 2, 3))
+        TP += tp.sum().item(); FP += fp.sum().item(); FN += fn.sum().item()
+        TN += ((1 - p) * (1 - g)).sum().item()
+        D.append((2 * tp + 1e-6) / (2 * tp + fp + fn + 1e-6)); I.append((tp + 1e-6) / (tp + fp + fn + 1e-6))
+    return dict(iou=TP / (TP + FP + FN), dsc=2 * TP / (2 * TP + FP + FN), acc=(TP + TN) / (TP + TN + FP + FN),
+                sp=TN / (TN + FP), se=TP / (TP + FN),
+                dice_img=torch.cat(D).mean().item(), iou_img=torch.cat(I).mean().item())
+
+def train_mlu(a):
+    """Receita do MambaLiteUNet (configs/config_setting.py, train.py, engine.py):
+    300 épocas, batch 8, AdamW(lr 1e-3, betas (0.9, 0.999), wd 1e-2), CosineAnnealingLR(T_max=50,
+    eta_min=1e-5) com step por época, BCE+Dice, sem grad clip, sem early stopping. A cada época
+    calcula a loss média na validação (batch 1) e guarda o checkpoint de MENOR loss de validação;
+    no fim avalia esse checkpoint no teste com métricas globais e limiar 0.5."""
+    seed_all(a.seed); dev = "cuda"
+    out = Path(a.out) / f"{a.variant}{a.tag}_s{a.seed}"; out.mkdir(parents=True, exist_ok=True)
+    cfg = vars(a).copy(); cfg.update(epochs=300, bs=8, lr=1e-3, wd=1e-2, T_max=50, eta_min=1e-5)
+    json.dump(cfg, open(out / "config.json", "w"), indent=1)
+    winit = lambda w: np.random.seed((torch.initial_seed() + w) % 2**32)
+    tr = DataLoader(ISICDatasetMLU(a.data, "train", True), 8, shuffle=True, num_workers=8,
+                    pin_memory=True, worker_init_fn=winit)
+    va = DataLoader(ISICDatasetMLU(a.data, "val", False), 1, num_workers=2)
+    te = DataLoader(ISICDatasetMLU(a.data, "test", False), 16, num_workers=2)
+    model = build_model(cfg).to(dev)
+    n_params = sum(p.numel() for p in model.parameters()) / 1e6
+    print(f"{a.variant}{a.tag} [protocolo mlu] | {n_params:.2f} M params")
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=1e-2)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=50, eta_min=1e-5)
+    best, best_ep = float("inf"), -1
+    for ep in range(300):
+        model.train(); t0, tot = time.time(), 0
+        for x, y in tr:
+            x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
+            loss = seg_loss(model(x), y)
+            opt.zero_grad(set_to_none=True); loss.backward(); opt.step(); tot += loss.item()
+        sched.step()
+        model.eval(); vl = 0
+        with torch.no_grad():
+            for x, y in va:
+                vl += seg_loss(model(x.to(dev)), y.to(dev)).item()
+        vl /= len(va)
+        print(f"ep {ep:3d} loss {tot/len(tr):.4f} val loss {vl:.4f} lr {opt.param_groups[0]['lr']:.2e} ({time.time()-t0:.0f}s)")
+        if vl < best:
+            best, best_ep = vl, ep; torch.save(model.state_dict(), out / "best.pt")
+    model.load_state_dict(torch.load(out / "best.pt", weights_only=True))
+    m = global_metrics(model, te, dev)
+    res = dict(variant=a.variant, tag=a.tag, seed=a.seed, params_M=n_params, protocol="mlu",
+               val_loss=best, best_epoch=best_ep, **{f"test_{k}": v for k, v in m.items()})
     json.dump(res, open(out / "result.json", "w")); print(res)
 
 if __name__ == "__main__":

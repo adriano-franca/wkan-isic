@@ -189,27 +189,74 @@ class WKANDown(nn.Module):
 
 
 class WKANUp(nn.Module):
-    def __init__(self, cin, cout, skip, depth, use_wavelet, use_kan, wave=WAVE, **kan):
+    def __init__(self, cin, cout, skip, depth, use_wavelet, use_kan, wave=WAVE, cga=False, **kan):
         super().__init__()
         self.up = ConvIWT(cin, cout, use_wavelet, wave)
+        self.gate = CGA(skip) if cga else None
         self.fuse = nn.Conv2d(cout + skip, cout, 1)
         self.blocks = blocks(cout, depth, use_kan, **kan)
     def forward(self, x, skip):
-        return self.blocks(self.fuse(torch.cat([self.up(x), skip], 1)))
+        u = self.up(x)
+        if self.gate is not None:
+            skip = self.gate(skip, u)
+        return self.blocks(self.fuse(torch.cat([u, skip], 1)))
 
 
-class UpBlock(nn.Module):                  # ConvTranspose -> concat skip -> ConvBlock
-    def __init__(self, cin, cout, skip, bn=False):
+class _TokenMLP(nn.Module):               # substituto do bloco Mamba (controle "Mamba-off" do MambaLiteUNet)
+    def __init__(self, c, ratio=2):         # LayerNorm por pixel -> Linear -> GELU -> Linear, com residual
+        super().__init__()
+        self.norm = nn.LayerNorm(c)
+        self.mlp = nn.Sequential(nn.Linear(c, ratio * c), nn.GELU(), nn.Linear(ratio * c, c))
+    def forward(self, x):
+        t = x.permute(0, 2, 3, 1)
+        return x + self.mlp(self.norm(t)).permute(0, 3, 1, 2)
+
+
+def _dwc(c):                               # DWConv3x3 -> BN -> ReLU
+    return nn.Sequential(nn.Conv2d(c, c, 3, padding=1, groups=c, bias=False), nn.BatchNorm2d(c), nn.ReLU(inplace=True))
+
+
+class CGA(nn.Module):
+    """Cross-Gated Attention nos skips (MambaLiteUNet, Eqs. 5-7), versão sem Mamba.
+    x = skip do encoder, g = feature do decoder já na mesma resolução. Os canais são divididos em
+    `branches` pares (x_i, g_i); cada um passa por um token-MLP (h), e o portão é cruzado:
+        cross_i = h_i(x) * sigmoid(DWC(g_i)) + h_i(g) * sigmoid(DWC(x_i))
+    psi = sigmoid(Conv3x3(ReLU(BN(concat(cross_i))))) e a saída é psi * x (só o skip é filtrado)."""
+    def __init__(self, c, branches=4):
+        super().__init__()
+        assert c % branches == 0, (c, branches)
+        self.k, cb = branches, c // branches
+        self.hx = nn.ModuleList(_TokenMLP(cb) for _ in range(branches))
+        self.hg = nn.ModuleList(_TokenMLP(cb) for _ in range(branches))
+        self.dx = nn.ModuleList(_dwc(cb) for _ in range(branches))
+        self.dg = nn.ModuleList(_dwc(cb) for _ in range(branches))
+        self.psi = nn.Sequential(nn.BatchNorm2d(c), nn.ReLU(inplace=True), nn.Conv2d(c, c, 3, padding=1))
+
+    def forward(self, x, g):
+        xs, gs = x.chunk(self.k, 1), g.chunk(self.k, 1)
+        cross = []
+        for i in range(self.k):
+            hx, hg = self.hx[i](xs[i]), self.hg[i](gs[i])
+            cross.append(hx * torch.sigmoid(self.dg[i](hg)) + hg * torch.sigmoid(self.dx[i](hx)))
+        return torch.sigmoid(self.psi(torch.cat(cross, 1))) * x
+
+
+class UpBlock(nn.Module):                  # ConvTranspose -> [CGA no skip] -> concat skip -> ConvBlock
+    def __init__(self, cin, cout, skip, bn=False, cga=False):
         super().__init__()
         self.up = nn.ConvTranspose2d(cin, cout, 2, stride=2)
+        self.gate = CGA(skip) if cga else None
         self.conv = ConvBlock(cout + skip, cout, bn)
     def forward(self, x, skip):
-        return self.conv(torch.cat([self.up(x), skip], 1))
+        u = self.up(x)
+        if self.gate is not None:
+            skip = self.gate(skip, u)
+        return self.conv(torch.cat([u, skip], 1))
 
 
 class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
-                 grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE):
+                 grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False):
         super().__init__()
         kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
@@ -220,9 +267,10 @@ class WKANUNet(nn.Module):
         self.down2 = WKANDown(4 * C, 8 * C, 2, use_wavelet, use_kan, wave, **kan)     # H/16, 8C
         self.attn = (nn.Sequential(*[GlobalAttnBlock(8 * C) for _ in range(attn_depth)])
                      if attn_depth > 0 else nn.Identity())                            # contexto global
-        self.up1 = WKANUp(8 * C, 4 * C, 4 * C, 1, use_wavelet, use_kan, wave, **kan)  # H/8,  4C
-        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn)       # H/4
-        self.dec2 = UpBlock(2 * C, C, C, bn)               # H/2
+        # cga: portões nos skips H/8, H/4 e H/2; o skip de resolução cheia fica sem portão (como no artigo)
+        self.up1 = WKANUp(8 * C, 4 * C, 4 * C, 1, use_wavelet, use_kan, wave, cga, **kan)  # H/8, 4C
+        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn, cga)  # H/4
+        self.dec2 = UpBlock(2 * C, C, C, bn, cga)          # H/2
         self.dec1 = UpBlock(C, C, C, bn)                   # H
         self.head = nn.Conv2d(C, out_ch, 1)                # logits (sem sigmoid)
 
@@ -249,4 +297,5 @@ def build_model(cfg):
     g = cfg.get("grid_range", 1.0)
     return WKANUNet(3, 1, cfg.get("C", 32), use_wavelet=w, use_kan=k,
                     grid_size=cfg.get("grid_size", 5), grid_range=(-g, g),
-                    bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE))
+                    bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE),
+                    cga=cfg.get("cga", False))

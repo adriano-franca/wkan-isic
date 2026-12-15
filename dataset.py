@@ -38,3 +38,30 @@ class ISICDataset(Dataset):
     def __getitem__(self, i):
         o = self.tf(image=self.x[i], mask=self.y[i])
         return o["image"], o["mask"].unsqueeze(0).float()
+
+class ISICDatasetMLU(Dataset):
+    """Protocolo do MambaLiteUNet (loader.py, isic_loader): entrada só /255 (sem média/desvio) e,
+    no treino, p=0.5 rot90(k∈{0..3}) + flip num eixo aleatório; p=0.5 rotação de randint(20, 80)
+    graus com vizinho mais próximo (order=0), sem reshape, borda preenchida com 0."""
+    def __init__(self, root, split, train):
+        d = np.load(f"{root}/{split}.npz")
+        self.x, self.y, self.train = d["x"], d["y"], train
+
+    def __len__(self):
+        return len(self.x)
+
+    def __getitem__(self, i):
+        import torch
+        from scipy import ndimage
+        x, y = self.x[i], self.y[i]
+        if self.train:
+            if np.random.random() > 0.5:
+                k = np.random.randint(0, 4); x, y = np.rot90(x, k), np.rot90(y, k)
+                ax = np.random.randint(0, 2); x, y = np.flip(x, ax), np.flip(y, ax)
+            if np.random.random() > 0.5:
+                ang = np.random.randint(20, 80)
+                x = ndimage.rotate(x, ang, order=0, reshape=False)
+                y = ndimage.rotate(y, ang, order=0, reshape=False)
+        x = torch.from_numpy(np.ascontiguousarray(x).transpose(2, 0, 1).astype(np.float32) / 255.0)
+        y = torch.from_numpy(np.ascontiguousarray(y)[None].astype(np.float32))
+        return x, y
