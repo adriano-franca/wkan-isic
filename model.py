@@ -138,26 +138,31 @@ class GlobalAttnBlock(nn.Module):
         return t.transpose(1, 2).reshape(B, C, H, W)
 
 
-class WPatchEmbed(nn.Module):              # Conv3x3 -> DWT -> concat(4 sub-bandas) -> 1x1 -> LayerNorm
-    def __init__(self, cin, cout, use_wavelet=True, wave=WAVE):
+class WPatchEmbed(nn.Module):              # Conv3x3 -> DWT -> concat(4 sub-bandas[, imagem]) -> 1x1 -> LayerNorm
+    def __init__(self, cin, cout, use_wavelet=True, wave=WAVE, img_ch=0):
         super().__init__()
         self.use_wavelet = use_wavelet
         self.conv = nn.Conv2d(cin, cout, 3, padding=1)
         if use_wavelet:
             self.dwt = DWTForward(J=1, wave=wave, mode=MODE)
-            self.proj = nn.Conv2d(4 * cout, cout, 1)
+            self.proj = nn.Conv2d(4 * cout + img_ch, cout, 1)
         else:
             self.down = nn.Conv2d(cout, cout, 2, stride=2)     # downsample sem wavelet
+            if img_ch:
+                self.fuse_img = nn.Conv2d(cout + img_ch, cout, 1)
         self.norm = nn.LayerNorm(cout)
 
-    def forward(self, x):
+    def forward(self, x, img=None):        # img: imagem já reduzida para a resolução de SAÍDA (pós-DWT)
         x = self.conv(x)
         if self.use_wavelet:
             ll, yh = self.dwt(x)
             h = yh[0]                                          # B,C,3,H/2,W/2
-            x = self.proj(torch.cat([ll, h[:, :, 0], h[:, :, 1], h[:, :, 2]], 1))
+            bands = [ll, h[:, :, 0], h[:, :, 1], h[:, :, 2]]
+            x = self.proj(torch.cat(bands if img is None else bands + [img], 1))
         else:
             x = self.down(x)
+            if img is not None:
+                x = self.fuse_img(torch.cat([x, img], 1))
         B, C, H, W = x.shape
         return self.norm(x.flatten(2).transpose(1, 2)).transpose(1, 2).reshape(B, C, H, W)
 
@@ -180,12 +185,12 @@ class ConvIWT(nn.Module):                  # Conv 2x2 -> separa 4 sub-bandas -> 
 
 
 class WKANDown(nn.Module):
-    def __init__(self, cin, cout, depth, use_wavelet, use_kan, wave=WAVE, **kan):
+    def __init__(self, cin, cout, depth, use_wavelet, use_kan, wave=WAVE, img_ch=0, **kan):
         super().__init__()
-        self.embed = WPatchEmbed(cin, cout, use_wavelet, wave)
+        self.embed = WPatchEmbed(cin, cout, use_wavelet, wave, img_ch)
         self.blocks = blocks(cout, depth, use_kan, **kan)
-    def forward(self, x):
-        return self.blocks(self.embed(x))
+    def forward(self, x, img=None):
+        return self.blocks(self.embed(x, img))
 
 
 class WKANUp(nn.Module):
@@ -256,15 +261,21 @@ class UpBlock(nn.Module):                  # ConvTranspose -> [CGA no skip] -> c
 
 class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
-                 grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False):
+                 grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
+                 img_pyramid=False):
         super().__init__()
         kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
+        # img_pyramid: imagem reduzida I↓2^k fundida em cada nível k=1..4 do encoder (DAW-Mamba, seção 2.1).
+        # Em down1/down2 ela entra depois da DWT, junto das sub-bandas, que é onde o mapa já está em H/2^k
+        # (sem wavelet: depois da conv 2x2 com stride 2, seguida de uma 1x1).
+        self.img_pyramid = img_pyramid
+        p = in_ch if img_pyramid else 0
         self.enc1 = ConvBlock(in_ch, C, bn)                # H,    C
-        self.enc2 = ConvBlock(C, C, bn)                    # H/2,  C
-        self.enc3 = ConvBlock(C, 2 * C, bn)                # H/4,  2C
-        self.down1 = WKANDown(2 * C, 4 * C, 2, use_wavelet, use_kan, wave, **kan)     # H/8,  4C
-        self.down2 = WKANDown(4 * C, 8 * C, 2, use_wavelet, use_kan, wave, **kan)     # H/16, 8C
+        self.enc2 = ConvBlock(C + p, C, bn)                # H/2,  C
+        self.enc3 = ConvBlock(C + p, 2 * C, bn)            # H/4,  2C
+        self.down1 = WKANDown(2 * C, 4 * C, 2, use_wavelet, use_kan, wave, p, **kan)  # H/8,  4C
+        self.down2 = WKANDown(4 * C, 8 * C, 2, use_wavelet, use_kan, wave, p, **kan)  # H/16, 8C
         self.attn = (nn.Sequential(*[GlobalAttnBlock(8 * C) for _ in range(attn_depth)])
                      if attn_depth > 0 else nn.Identity())                            # contexto global
         # cga: portões nos skips H/8, H/4 e H/2; o skip de resolução cheia fica sem portão (como no artigo)
@@ -276,10 +287,17 @@ class WKANUNet(nn.Module):
 
     def forward(self, x):
         x1 = self.enc1(x)
-        x2 = self.enc2(self.pool(x1))
-        x3 = self.enc3(self.pool(x2))
-        x4 = self.down1(x3)
-        x5 = self.attn(self.down2(x4))
+        if self.img_pyramid:
+            i1, i2, i3, i4 = (F.avg_pool2d(x, 2 ** k) for k in (1, 2, 3, 4))
+            x2 = self.enc2(torch.cat([self.pool(x1), i1], 1))
+            x3 = self.enc3(torch.cat([self.pool(x2), i2], 1))
+            x4 = self.down1(x3, i3)
+            x5 = self.attn(self.down2(x4, i4))
+        else:
+            x2 = self.enc2(self.pool(x1))
+            x3 = self.enc3(self.pool(x2))
+            x4 = self.down1(x3)
+            x5 = self.attn(self.down2(x4))
         d = self.up1(x5, x4)
         d = self.dec3(d, x3)
         d = self.dec2(d, x2)
@@ -298,4 +316,4 @@ def build_model(cfg):
     return WKANUNet(3, 1, cfg.get("C", 32), use_wavelet=w, use_kan=k,
                     grid_size=cfg.get("grid_size", 5), grid_range=(-g, g),
                     bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE),
-                    cga=cfg.get("cga", False))
+                    cga=cfg.get("cga", False), img_pyramid=cfg.get("img_pyramid", False))

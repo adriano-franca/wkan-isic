@@ -55,6 +55,8 @@ def main():
     a.add_argument("--bn", action="store_true", help="BatchNorm nos ConvBlocks")
     a.add_argument("--attn", type=int, default=0, help="nº de blocos de self-attention no gargalo")
     a.add_argument("--cga", action="store_true", help="Cross-Gated Attention (sem Mamba) nos skips H/8, H/4, H/2")
+    a.add_argument("--img-pyramid", action="store_true",
+                   help="funde a imagem reduzida (I↓2^k) em cada nível do encoder")
     a.add_argument("--wave", default="db4")
     a.add_argument("--loss", default="bce_dice", choices=["bce_dice", "bce_tversky"])
     a.add_argument("--ema", type=float, default=0.0, help="decay do EMA dos pesos (ex.: 0.999); 0 = desliga")
