@@ -6,8 +6,9 @@ IoU são calculados por imagem e depois tirada a média, salvo quando a tabela i
 
 ## Configuração comum
 
-Vale para todos os experimentos, com duas exceções: o run_wave_bs32 usa batch 32 e outras wavelets, e o
-run_mlu usa a receita do MambaLiteUNet, descrita na seção dele.
+Vale para todos os experimentos, com estas exceções: o run_wave_bs32, o run_color, o run_encoder, o
+run_encdwt e as linhas de pirâmide de imagem do run_v3 usam batch 32; o run_wave_bs32 testa outras wavelets;
+o run_mlu usa a receita do MambaLiteUNet, descrita na seção dele.
 
 | item | valor |
 |---|---|
@@ -33,6 +34,86 @@ run_mlu usa a receita do MambaLiteUNet, descrita na seção dele.
 | run_final | 2694 (treino + val400 + val oficial) | — | 1000 | 150 épocas fixas | última época / 0,5 |
 | run_mlu | 2594 (treino oficial) | 100 (validação oficial) | 1000 | 300 épocas fixas | menor loss de validação / 0,5 |
 | run_wave_bs32 | 2594 (treino oficial) | 100 (validação oficial) | 1000 | early stopping, patience 30 | melhor val dice / 0,5 |
+| run_color | 2594 (treino oficial) | 100 (validação oficial) | 1000 | early stopping, patience 30 | melhor val dice / 0,5 |
+| run_encoder | 2594 (treino oficial) | 100 (validação oficial) | 1000 | early stopping, patience 30 | melhor val dice / 0,5 |
+| run_encdwt | 2594 (treino oficial) | 100 (validação oficial) | 1000 | early stopping, patience 30 | melhor val dice / 0,5 |
+
+O `result.json` também guarda o test dice com o limiar escolhido na validação (`test_dice_thr`), mas as
+tabelas usam sempre o limiar 0,5.
+
+## Resumo de todos os experimentos
+
+Teste oficial (1000 imagens), média ± desvio entre 3 seeds, limiar 0,5. "IoU global" soma os pixels de todo
+o teste (métrica do MambaLiteUNet). Em negrito, o melhor test dice de cada bloco.
+
+**Redes:**
+
+- **U-Net:** encoder e decoder convolucionais; desce com average pooling e sobe com convolução transposta.
+- **KAN-UNet:** U-Net com blocos KAN (B-spline) nos 2 níveis mais profundos.
+- **W-UNet:** U-Net em que os 2 níveis mais profundos descem com DWT db4 e a 1ª subida usa IWT. Os blocos são
+  MLP, com o mesmo número de parâmetros dos blocos KAN.
+- **WKAN-UNet:** a rede do artigo, com DWT, IWT e blocos KAN.
+- **R18:** os níveis H/2 a H/16 do encoder são trocados por uma ResNet-18 até o layer3.
+
+| experimento | rede | descrição | params | val dice | test dice | test IoU | IoU global |
+|---|---|---|---|---|---|---|---|
+| **run_v3**: validação oficial (100), batch 16 | U-Net | baseline convolucional | 2,79 M | 88,62 ± 0,06 | 87,31 ± 0,34 | 79,86 ± 0,40 | 75,61 |
+| | KAN-UNet | KAN no grid [−1, 1] | 2,79 M | 88,05 ± 0,41 | 87,54 ± 0,21 | 79,99 ± 0,18 | 76,52 |
+| | W-UNet | DWT + IWT, blocos MLP | 3,19 M | 89,22 ± 0,46 | 88,18 ± 0,52 | 80,85 ± 0,79 | 77,76 |
+| | **WKAN-UNet** | **rede do artigo** | 3,19 M | 89,31 ± 0,39 | **88,47 ± 0,61** | **81,16 ± 0,78** | **78,40** |
+| | KAN-UNet | grid da KAN em [−2, 2] | 2,79 M | 88,11 ± 0,56 | 86,77 ± 0,75 | 78,96 ± 1,12 | — |
+| | WKAN-UNet | grid da KAN em [−2, 2] | 3,19 M | 89,52 ± 0,13 | 88,35 ± 0,39 | 80,80 ± 0,63 | — |
+| | W-UNet | + self-attention no gargalo | 3,71 M | 88,90 ± 0,53 | 87,88 ± 0,35 | 80,54 ± 0,53 | — |
+| | WKAN-UNet | grid [−2, 2] + attention no gargalo | 3,72 M | 89,87 ± 0,10 | 87,83 ± 0,17 | 80,19 ± 0,41 | — |
+| | W-UNet | + pirâmide de imagem (imagem reduzida somada após cada DWT), batch 32 | 3,19 M | 89,43 ± 0,26 | 88,00 ± 0,29 | 80,67 ± 0,49 | — |
+| | WKAN-UNet | + pirâmide de imagem, batch 32 | 3,19 M | 89,20 ± 0,16 | 88,09 ± 0,24 | 80,63 ± 0,41 | — |
+| **run_v4**: validação de 400 tiradas do treino, batch 16 | U-Net | baseline | 2,79 M | 87,99 ± 0,06 | 86,79 ± 0,33 | 78,75 ± 0,39 | — |
+| | KAN-UNet | grid [−1, 1] | 2,79 M | 88,03 ± 0,14 | 86,91 ± 0,18 | 78,82 ± 0,22 | — |
+| | KAN-UNet | grid [−2, 2] | 2,79 M | 88,10 ± 0,15 | 86,87 ± 0,26 | 78,77 ± 0,36 | — |
+| | W-UNet | DWT + IWT | 3,19 M | 88,64 ± 0,19 | 87,64 ± 0,24 | 79,74 ± 0,34 | — |
+| | W-UNet | + BatchNorm + EMA dos pesos | 3,19 M | 88,58 ± 0,33 | 87,57 ± 0,24 | 79,69 ± 0,34 | — |
+| | W-UNet | + attention no gargalo | 3,71 M | 88,48 ± 0,33 | 87,29 ± 0,40 | 79,35 ± 0,72 | — |
+| | **W-UNet** | **+ CGA nos skips** (portões cruzados do MambaLiteUNet, sem Mamba) | 3,43 M | 88,52 ± 0,14 | **87,83 ± 0,29** | **80,12 ± 0,38** | — |
+| | WKAN-UNet | rede do artigo | 3,19 M | 88,31 ± 0,02 | 87,47 ± 0,40 | 79,57 ± 0,62 | — |
+| | WKAN-UNet | + EMA | 3,19 M | 88,45 ± 0,02 | 87,67 ± 0,02 | 79,80 ± 0,08 | — |
+| | WKAN-UNet | + BatchNorm | 3,19 M | 88,68 ± 0,24 | 87,62 ± 0,26 | 79,68 ± 0,30 | — |
+| | WKAN-UNet | + BatchNorm + EMA | 3,19 M | 88,54 ± 0,22 | 87,47 ± 0,03 | 79,46 ± 0,11 | — |
+| | WKAN-UNet | grid [−2, 2] | 3,19 M | 88,40 ± 0,12 | 87,42 ± 0,17 | 79,41 ± 0,27 | — |
+| | WKAN-UNet | grid [−2, 2] + attention | 3,72 M | 88,76 ± 0,11 | 87,50 ± 0,40 | 79,47 ± 0,66 | — |
+| **run_final**: 2694 imagens de treino, sem validação, 150 épocas, batch 16 | **W-UNet** | **DWT + IWT** | 3,19 M | — | **88,48 ± 0,16** | **81,00 ± 0,26** | — |
+| | W-UNet | + EMA | 3,19 M | — | 88,28 ± 0,07 | 80,72 ± 0,09 | — |
+| | W-UNet | + BatchNorm | 3,19 M | — | 88,37 ± 0,08 | 80,98 ± 0,23 | — |
+| | W-UNet | + attention no gargalo | 3,71 M | — | 87,91 ± 0,09 | 80,37 ± 0,20 | — |
+| **run_wave_bs32**: validação oficial, batch 32 | **W-UNet** | **wavelet db4** | 3,19 M | 89,12 ± 0,29 | **88,28 ± 0,28** | **80,93 ± 0,42** | **77,85** |
+| | W-UNet | wavelet sym4 | 3,19 M | 89,07 ± 0,13 | 87,97 ± 0,09 | 80,69 ± 0,29 | 76,76 |
+| | W-UNet | wavelet db2 | 3,19 M | 88,77 ± 0,75 | 87,92 ± 0,25 | 80,41 ± 0,33 | 77,43 |
+| | W-UNet | wavelet bior4.4 | 3,19 M | 88,77 ± 0,11 | 87,74 ± 0,27 | 80,25 ± 0,36 | 76,92 |
+| | W-UNet | wavelet haar | 3,19 M | 88,95 ± 0,08 | 87,59 ± 0,19 | 80,00 ± 0,30 | 76,69 |
+| **run_color**: validação oficial, batch 32 | W-UNet | db4 + augmentation de cor forte | 3,19 M | 88,81 ± 0,25 | 88,38 ± 0,29 | 81,21 ± 0,42 | — |
+| **run_encoder**: validação oficial, batch 32 | **R18 + IWT** | **ResNet-18 pré-treinada (ImageNet) + IWT na 1ª subida** | 3,72 M | 90,22 ± 0,32 | **89,09 ± 0,06** | **81,91 ± 0,14** | **80,15** |
+| | R18 sem wavelet | ResNet-18 pré-treinada, decoder só com convolução transposta | 3,33 M | 89,95 ± 0,45 | 88,85 ± 0,13 | 81,51 ± 0,28 | 79,87 |
+| | R18 sem pré-treino | ResNet-18 com pesos aleatórios + IWT | 3,72 M | 90,01 ± 0,09 | 88,56 ± 0,36 | 81,46 ± 0,70 | 78,56 |
+| **run_encdwt**: validação oficial, batch 32 | R18 + DWT + IWT | ResNet-18 pré-treinada + DWT somada às 4 descidas + IWT nas 4 subidas | 3,99 M | 90,16 ± 0,22 | 88,52 ± 0,01 | 80,93 ± 0,04 | 79,54 |
+
+**Sem treinar (TTA = média das 8 rotações/espelhamentos; ensemble = média das probabilidades dos 3 seeds):**
+
+| base | TTA / ensemble | test dice | IoU global | DSC global |
+|---|---|---|---|---|
+| W-UNet db4 (run_wave_bs32) | ensemble + TTA | 88,86 | 79,09 | 88,33 |
+| R18 + IWT | 1 rede + TTA (média dos 3 seeds) | 89,66 | 81,01 | — |
+| R18 + IWT | ensemble | 89,74 | 81,20 | — |
+| **R18 + IWT** | **ensemble + TTA** | **90,02** | **81,58** | **89,87** |
+| as 15 redes do run_encoder, run_encdwt e run_wave_bs32 (db4) | ensemble + TTA | 89,93 | 81,42 | — |
+
+O protocolo do MambaLiteUNet (run_mlu) só usa métricas globais e está na seção dele.
+
+**Cuidados ao comparar:**
+
+- O run_v4 valida em 400 imagens tiradas do treino, então treina com menos dados e tem números mais baixos. O
+  run_final não tem validação.
+- Linhas com batch 16 e com batch 32 não são diretamente comparáveis. A comparação justa da melhor rede é
+  contra a W-UNet db4 do run_wave_bs32 (mesmo protocolo): 89,09 contra 88,28.
+- Melhor rede única até agora: **R18 + IWT**. Melhor resultado geral: seu ensemble de 3 seeds com TTA.
 
 ### run_v3 — validação oficial (100 imagens)
 
@@ -46,6 +127,13 @@ run_mlu usa a receita do MambaLiteUNet, descrita na seção dele.
 | WKAN-UNet | sim | sim | grid [−2, 2] | 3.19 M | 89.52 ± 0.13 | 88.35 ± 0.39 | 80.80 ± 0.63 |
 | W-UNet | sim | não | atenção no gargalo | 3.71 M | 88.90 ± 0.53 | 87.88 ± 0.35 | 80.54 ± 0.53 |
 | WKAN-UNet | sim | sim | grid [−2, 2], atenção no gargalo | 3.72 M | 89.87 ± 0.10 | 87.83 ± 0.17 | 80.19 ± 0.41 |
+| W-UNet | sim | não | pirâmide de imagem, batch 32 | 3.19 M | 89.43 ± 0.26 | 88.00 ± 0.29 | 80.67 ± 0.49 |
+| WKAN-UNet | sim | sim | grid [−1, 1], pirâmide de imagem, batch 32 | 3.19 M | 89.20 ± 0.16 | 88.09 ± 0.24 | 80.63 ± 0.41 |
+
+As linhas de pirâmide de imagem (ideia do DAW-Mamba: a imagem reduzida à resolução de cada nível é
+concatenada às sub-bandas logo após cada DWT) foram treinadas na branch `img-pyramid`, com batch 32. A W-UNet
+com pirâmide perdeu no teste nos 3 seeds para a W-UNet db4 do run_wave_bs32 (88,00 contra 88,28), e a
+WKAN-UNet com pirâmide ficou abaixo da versão sem pirâmide (88,09 contra 88,47). Descartada.
 
 #### run_v3 — modelos do artigo da WKAN-UNet, métricas somando os pixels do teste
 
@@ -94,6 +182,10 @@ Nas tabelas acima, ao contrário, o Dice e o IoU são calculados por imagem e de
 | WKAN-UNet | sim | sim | grid [−2, 2] | 3.19 M | 88.40 ± 0.12 | 87.42 ± 0.17 | 79.41 ± 0.27 |
 | W-UNet | sim | não | atenção no gargalo | 3.71 M | 88.48 ± 0.33 | 87.29 ± 0.40 | 79.35 ± 0.72 |
 | WKAN-UNet | sim | sim | grid [−2, 2], atenção no gargalo | 3.72 M | 88.76 ± 0.11 | 87.50 ± 0.40 | 79.47 ± 0.66 |
+| W-UNet | sim | não | CGA nos skips H/8, H/4, H/2 | 3.43 M | 88.52 ± 0.14 | 87.83 ± 0.29 | 80.12 ± 0.38 |
+
+CGA = Cross-Gated Attention do MambaLiteUNet, sem o bloco Mamba (trocado por um MLP por pixel). Ficou +0,19
+de test dice acima da W-UNet sem CGA, mas abaixo dela na validação (88,52 contra 88,64): sem ganho confiável.
 
 ### run_final — retreino com 2694 imagens, sem validação (modelo final)
 
@@ -180,6 +272,82 @@ Só a wavelet muda entre as linhas. Todas as redes têm 3,19 M de parâmetros, p
 - Dobrar o batch não mudou o resultado da db4: 88,28 com batch 32 e 88,18 com batch 16 (run_v3).
 - A db4 foi mantida por ser a do artigo original e ter a maior média na validação.
 
+### run_color — augmentation de cor forte (W-UNet db4, batch 32)
+
+| configuração | val dice | test dice | test IoU |
+|---|---|---|---|
+| W-UNet db4 (run_wave_bs32) | 89.12 ± 0.29 | 88.28 ± 0.28 | 80.93 ± 0.42 |
+| + cor forte (`--strong-color`) | 88.81 ± 0.25 | 88.38 ± 0.29 | 81.21 ± 0.42 |
+
++0,10 no teste e −0,31 na validação: sem ganho.
+
+### run_encoder — encoder ResNet-18 (batch 32)
+
+A ResNet-18 (conv1 até layer3) substitui enc2, enc3, down1 e down2. Ela devolve os mapas em H/2 (64 canais),
+H/4 (64), H/8 (128) e H/16 (256). O enc1 em resolução cheia e o decoder continuam iguais. Pré-treino:
+ImageNet (torchvision IMAGENET1K_V1). Flags: `--encoder resnet18`, `--no-pretrained`.
+
+| rede | params | val dice | test dice | test IoU | IoU global | DSC global | AC | SP | SE |
+|---|---|---|---|---|---|---|---|---|---|
+| W-UNet db4 (referência, run_wave_bs32) | 3.19 M | 89.12 ± 0.29 | 88.28 ± 0.28 | 80.93 ± 0.42 | 77.85 ± 0.31 | 87.55 ± 0.20 | 93.14 | 95.84 | 86.19 |
+| **R18 pré-treinada + IWT** | 3.72 M | **90.22 ± 0.32** | **89.09 ± 0.06** | **81.91 ± 0.14** | **80.15 ± 0.18** | **88.98 ± 0.11** | **93.85** | 95.80 | 88.83 |
+| R18 sem pré-treino + IWT | 3.72 M | 90.01 ± 0.09 | 88.56 ± 0.36 | 81.46 ± 0.70 | 78.56 ± 0.27 | 87.99 ± 0.17 | 93.38 | 95.98 | 86.69 |
+| R18 pré-treinada, sem wavelet | 3.33 M | 89.95 ± 0.45 | 88.85 ± 0.13 | 81.51 ± 0.28 | 79.87 ± 0.24 | 88.81 ± 0.15 | 93.75 | 95.70 | 88.71 |
+
+**Leitura:**
+
+- A R18 pré-treinada + IWT ganha da referência por +0,81 de test dice e +2,3 de IoU global, à frente nos 3
+  seeds na validação e no teste. É a melhor rede única até agora.
+- A maior parte do ganho vem do pré-treino: +0,53 de test dice e +1,6 de IoU global sobre a mesma rede sem
+  pré-treino (à frente nos 3 seeds no teste; na validação a diferença é só +0,21).
+- A ResNet sem pré-treino ainda ganha +0,28 de test dice da referência.
+- A IWT no decoder dá +0,24 de test dice, à frente nos 3 seeds no teste, mas dividida na validação e com
+  0,39 M de parâmetros a mais: indício fraco.
+
+### run_encdwt — DWT na ResNet-18 e IWT em todo o decoder (batch 32)
+
+Ramo paralelo em cada uma das 4 descidas da ResNet (conv1, maxpool, layer2, layer3): DWT db4 → sub-bandas
+LH, HL, HH → conv 1×1, somado à saída da descida. A conv 1×1 começa em zero, então o treino parte da ResNet
+pré-treinada intacta. No decoder, as subidas dec3, dec2 e dec1 também passam a usar IWT. Flags: `--enc-dwt`,
+`--dec-iwt`.
+
+| rede | params | val dice | test dice | test IoU | IoU global | DSC global | AC | SP | SE |
+|---|---|---|---|---|---|---|---|---|---|
+| **R18 pré-treinada + IWT** (run_encoder) | 3.72 M | **90.22 ± 0.32** | **89.09 ± 0.06** | **81.91 ± 0.14** | **80.15 ± 0.18** | **88.98 ± 0.11** | **93.85** | **95.80** | 88.83 |
+| R18 + DWT + IWT nas 4 subidas | 3.99 M | 90.16 ± 0.22 | 88.52 ± 0.01 | 80.93 ± 0.04 | 79.54 ± 0.12 | 88.61 ± 0.08 | 93.51 | 94.77 | 90.27 |
+
+**Leitura:** empate na validação e −0,57 de test dice, atrás nos 3 seeds. A rede marca mais pele como lesão
+(área marcada a mais = 23,7% da lesão, contra 19,0%) e o contorno piora (HD95 mediana de 10,6 px contra 9,4).
+Descartada. Não foi testado qual das duas mudanças (DWT ou IWT) causou a piora.
+
+### TTA e ensemble (sem treinar)
+
+Probabilidades médias das 8 transformações diedrais (TTA) e/ou dos 3 seeds (ensemble), limiar 0,5. Detalhes
+em `experiments/analysis_exps/summary.txt` (`python -m scripts.analyze_exps --tta`).
+
+| base | configuração | test dice | IoU global | DSC global |
+|---|---|---|---|---|
+| R18 + IWT | 1 rede (média dos 3 seeds) | 89.09 | 80.15 | 88.98 |
+| R18 + IWT | 1 rede + TTA | 89.66 | 81.01 | — |
+| R18 + IWT | ensemble de 2 seeds + TTA | 89.93 | 81.46 | — |
+| R18 + IWT | ensemble de 3 seeds | 89.74 | 81.20 | — |
+| **R18 + IWT** | **ensemble de 3 seeds + TTA** | **90.02** | **81.58** | **89.87** |
+| 3 ResNets pré-treinadas diferentes, 1 seed cada | ensemble + TTA | 89.67 | 81.22 | — |
+| 5 arquiteturas, 1 seed cada | ensemble + TTA | 89.86 | 81.28 | — |
+| 15 redes (5 arquiteturas × 3 seeds) | ensemble + TTA | 89.93 | 81.42 | — |
+| W-UNet db4 | ensemble de 3 seeds + TTA | 88.86 | 79.09 | 88.33 |
+
+**Leitura:**
+
+- TTA + ensemble somam +0,93 de test dice e +1,4 de IoU global à R18 + IWT, sem treinar nada.
+- Ensemble de arquiteturas diferentes não ganha do ensemble de seeds da melhor rede: as variantes de ResNet
+  discordam em 2,2–2,5% dos pixels, quase o mesmo que dois seeds da mesma rede (2,3%, com TTA).
+- O ganho por seed cai rápido (1 → 2 → 3 seeds: 89,66 → 89,93 → 90,01, com TTA). Mais seeds servem mais
+  para comparações confiáveis do que para subir o resultado.
+- Limiar 0,6 (escolhido na validação) dá 90,09 de test dice, mas baixa o IoU global para 81,21. Para comparar
+  com o MambaLiteUNet, vale o 0,5.
+- Pós-processamento (manter o maior componente e preencher buracos) rende no máximo +0,06.
+
 ## Experimentos preliminares (1 seed, protocolos antigos — só para registro)
 
 | pasta | arquitetura | params | val dice | test dice | test IoU |
@@ -195,5 +363,7 @@ Só a wavelet muda entre as linhas. Todas as redes têm 3,19 M de parâmetros, p
 
 - `experiments/<experimento>/<config>_s<seed>/`: `config.json`, `result.json` e pesos (`best.pt` ou `final.pt`)
 - logs de treino: `experiments/run_v3/etapa*.log`, `experiments/run_v4/run_v4*.log`, `experiments/run_final/run_final.log`,
-  `experiments/run_mlu/run_mlu.log`, `experiments/run_wave_bs32/run_wave.log`
+  `experiments/run_mlu/run_mlu.log`, `experiments/run_wave_bs32/run_wave.log`, `experiments/run_color/run_color.log`,
+  `experiments/run_encoder/run_encoder.log`, `experiments/run_encdwt/run_encdwt.log`
+- análise de erros dos últimos experimentos: `experiments/analysis_exps/` (`python -m scripts.analyze_exps --tta`)
 - tabela por experimento: `python -m scripts.compare --runs experiments/run_v4`

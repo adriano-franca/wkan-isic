@@ -56,6 +56,11 @@ def main():
     a.add_argument("--attn", type=int, default=0, help="nº de blocos de self-attention no gargalo")
     a.add_argument("--cga", action="store_true", help="Cross-Gated Attention (sem Mamba) nos skips H/8, H/4, H/2")
     a.add_argument("--wave", default="db4")
+    a.add_argument("--encoder", default="conv", choices=["conv", "resnet18"],
+                   help="conv = encoder do artigo; resnet18 = ResNet-18 (ImageNet) até o layer3")
+    a.add_argument("--no-pretrained", action="store_true", help="resnet18 com inicialização aleatória (controle)")
+    a.add_argument("--enc-dwt", action="store_true", help="resnet18: soma os detalhes da DWT às 4 descidas")
+    a.add_argument("--dec-iwt", action="store_true", help="IWT também nas subidas dec3, dec2 e dec1")
     a.add_argument("--loss", default="bce_dice", choices=["bce_dice", "bce_tversky"])
     a.add_argument("--ema", type=float, default=0.0, help="decay do EMA dos pesos (ex.: 0.999); 0 = desliga")
     a.add_argument("--color-constancy", action="store_true")
@@ -80,7 +85,7 @@ def main():
     va = None if a.no_val else DataLoader(ISICDataset(a.data, "val", False, cc), 32, num_workers=2)
     te =DataLoader(ISICDataset(a.data, "test", False, cc), 32, num_workers=2)
 
-    model = build_model(cfg).to(dev)
+    model = build_model(cfg, init=True).to(dev)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"{a.variant}{a.tag} | {n_params:.2f} M params")
 
@@ -166,7 +171,7 @@ def train_mlu(a):
                     pin_memory=True, worker_init_fn=winit)
     va = DataLoader(ISICDatasetMLU(a.data, "val", False), 1, num_workers=2)
     te = DataLoader(ISICDatasetMLU(a.data, "test", False), 16, num_workers=2)
-    model = build_model(cfg).to(dev)
+    model = build_model(cfg, init=True).to(dev)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
     print(f"{a.variant}{a.tag} [protocolo mlu] | {n_params:.2f} M params")
     opt = torch.optim.AdamW(model.parameters(), lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=1e-2)

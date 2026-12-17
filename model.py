@@ -241,10 +241,10 @@ class CGA(nn.Module):
         return torch.sigmoid(self.psi(torch.cat(cross, 1))) * x
 
 
-class UpBlock(nn.Module):                  # ConvTranspose -> [CGA no skip] -> concat skip -> ConvBlock
-    def __init__(self, cin, cout, skip, bn=False, cga=False):
+class UpBlock(nn.Module):                  # ConvTranspose (ou ConvIWT) -> [CGA no skip] -> concat skip -> ConvBlock
+    def __init__(self, cin, cout, skip, bn=False, cga=False, iwt=False, wave=WAVE):
         super().__init__()
-        self.up = nn.ConvTranspose2d(cin, cout, 2, stride=2)
+        self.up = ConvIWT(cin, cout, True, wave) if iwt else nn.ConvTranspose2d(cin, cout, 2, stride=2)
         self.gate = CGA(skip) if cga else None
         self.conv = ConvBlock(cout + skip, cout, bn)
     def forward(self, x, skip):
@@ -254,32 +254,90 @@ class UpBlock(nn.Module):                  # ConvTranspose -> [CGA no skip] -> c
         return self.conv(torch.cat([u, skip], 1))
 
 
+class DWTDetail(nn.Module):
+    """Ramo paralelo a uma descida: DWT -> concat(LH, HL, HH) -> 1x1. A projeção começa em zero, então
+    no início do treino a descida original (pré-treinada) fica intacta."""
+    def __init__(self, cin, cout, wave=WAVE):
+        super().__init__()
+        self.dwt = DWTForward(J=1, wave=wave, mode=MODE)
+        self.proj = nn.Conv2d(3 * cin, cout, 1, bias=False)
+        nn.init.zeros_(self.proj.weight)
+
+    def forward(self, x):
+        return self.proj(self.dwt(x)[1][0].flatten(1, 2))      # B,C,3,H/2,W/2 -> B,3C,H/2,W/2
+
+
+class ResNet18Encoder(nn.Module):
+    """ResNet-18 até o layer3 no lugar de enc2, enc3, down1 e down2. Devolve os mapas em
+    H/2 (64 canais), H/4 (64), H/8 (128) e H/16 (256). Espera entrada com a normalização da ImageNet."""
+    def __init__(self):
+        super().__init__()
+        from torchvision.models import resnet18
+        r = resnet18(weights=None)
+        self.conv1, self.bn1, self.relu, self.maxpool = r.conv1, r.bn1, r.relu, r.maxpool
+        self.layer1, self.layer2, self.layer3 = r.layer1, r.layer2, r.layer3
+        self.dwt = None
+
+    def add_dwt(self, wave=WAVE):              # detalhes da DWT somados às 4 descidas (conv1, maxpool, layer2, layer3)
+        self.dwt = nn.ModuleList(DWTDetail(a, b, wave) for a, b in ((3, 64), (64, 64), (64, 128), (128, 256)))
+
+    def load_imagenet(self):
+        from torchvision.models import ResNet18_Weights
+        sd = ResNet18_Weights.IMAGENET1K_V1.get_state_dict(progress=False)
+        res = self.load_state_dict({k: v for k, v in sd.items() if not k.startswith(("layer4", "fc"))}, strict=False)
+        assert not res.unexpected_keys and all(k.startswith("dwt.") for k in res.missing_keys), res
+
+    def forward(self, x):
+        if self.dwt is not None:
+            x2 = self.relu(self.bn1(self.conv1(x)) + self.dwt[0](x))
+            x3 = self.layer1(self.maxpool(x2) + self.dwt[1](x2))
+            x4 = self.layer2[1](self.layer2[0](x3) + self.dwt[2](x3))    # a descida é o 1º bloco do layer
+            return x2, x3, x4, self.layer3[1](self.layer3[0](x4) + self.dwt[3](x4))
+        x2 = self.relu(self.bn1(self.conv1(x)))
+        x3 = self.layer1(self.maxpool(x2))
+        x4 = self.layer2(x3)
+        return x2, x3, x4, self.layer3(x4)
+
+
 class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
-                 grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False):
+                 grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
+                 encoder="conv", enc_dwt=False, dec_iwt=False):
         super().__init__()
+        assert not enc_dwt or encoder == "resnet18", "enc_dwt exige encoder resnet18"
         kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
         self.enc1 = ConvBlock(in_ch, C, bn)                # H,    C
-        self.enc2 = ConvBlock(C, C, bn)                    # H/2,  C
-        self.enc3 = ConvBlock(C, 2 * C, bn)                # H/4,  2C
-        self.down1 = WKANDown(2 * C, 4 * C, 2, use_wavelet, use_kan, wave, **kan)     # H/8,  4C
-        self.down2 = WKANDown(4 * C, 8 * C, 2, use_wavelet, use_kan, wave, **kan)     # H/16, 8C
+        self.encoder, c2 = encoder, C                      # c2: canais do skip em H/2
+        if encoder == "resnet18":                          # a wavelet fica só na IWT do up1
+            assert C == 32 and in_ch == 3, "resnet18 exige C=32 e entrada RGB"
+            self.backbone, c2 = ResNet18Encoder(), 64
+        else:
+            self.enc2 = ConvBlock(C, C, bn)                # H/2,  C
+            self.enc3 = ConvBlock(C, 2 * C, bn)            # H/4,  2C
+            self.down1 = WKANDown(2 * C, 4 * C, 2, use_wavelet, use_kan, wave, **kan)  # H/8,  4C
+            self.down2 = WKANDown(4 * C, 8 * C, 2, use_wavelet, use_kan, wave, **kan)  # H/16, 8C
         self.attn = (nn.Sequential(*[GlobalAttnBlock(8 * C) for _ in range(attn_depth)])
                      if attn_depth > 0 else nn.Identity())                            # contexto global
         # cga: portões nos skips H/8, H/4 e H/2; o skip de resolução cheia fica sem portão (como no artigo)
         self.up1 = WKANUp(8 * C, 4 * C, 4 * C, 1, use_wavelet, use_kan, wave, cga, **kan)  # H/8, 4C
-        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn, cga)  # H/4
-        self.dec2 = UpBlock(2 * C, C, C, bn, cga)          # H/2
-        self.dec1 = UpBlock(C, C, C, bn)                   # H
+        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn, cga, dec_iwt, wave)  # H/4
+        self.dec2 = UpBlock(2 * C, C, c2, bn, cga, dec_iwt, wave)         # H/2
+        self.dec1 = UpBlock(C, C, C, bn, False, dec_iwt, wave)            # H
         self.head = nn.Conv2d(C, out_ch, 1)                # logits (sem sigmoid)
+        if enc_dwt:                                        # por último, p/ não mudar a init do resto da rede
+            self.backbone.add_dwt(wave)
 
     def forward(self, x):
         x1 = self.enc1(x)
-        x2 = self.enc2(self.pool(x1))
-        x3 = self.enc3(self.pool(x2))
-        x4 = self.down1(x3)
-        x5 = self.attn(self.down2(x4))
+        if self.encoder == "resnet18":
+            x2, x3, x4, x5 = self.backbone(x)
+        else:
+            x2 = self.enc2(self.pool(x1))
+            x3 = self.enc3(self.pool(x2))
+            x4 = self.down1(x3)
+            x5 = self.down2(x4)
+        x5 = self.attn(x5)
         d = self.up1(x5, x4)
         d = self.dec3(d, x3)
         d = self.dec2(d, x2)
@@ -291,11 +349,17 @@ VARIANTS = {"unet": (False, False), "kanunet": (False, True),
             "wunet": (True, False), "wkanunet": (True, True)}   # (use_wavelet, use_kan)
 
 
-def build_model(cfg):
-    """Constrói o modelo a partir do config.json salvo pelo train.py (ou de um dict equivalente)."""
+def build_model(cfg, init=False):
+    """Constrói o modelo a partir do config.json salvo pelo train.py (ou de um dict equivalente).
+    init=True (início do treino): carrega os pesos da ImageNet no encoder, se a config pedir."""
     w, k = VARIANTS[cfg["variant"]]
     g = cfg.get("grid_range", 1.0)
-    return WKANUNet(3, 1, cfg.get("C", 32), use_wavelet=w, use_kan=k,
-                    grid_size=cfg.get("grid_size", 5), grid_range=(-g, g),
-                    bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE),
-                    cga=cfg.get("cga", False))
+    m = WKANUNet(3, 1, cfg.get("C", 32), use_wavelet=w, use_kan=k,
+                 grid_size=cfg.get("grid_size", 5), grid_range=(-g, g),
+                 bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE),
+                 cga=cfg.get("cga", False), encoder=cfg.get("encoder", "conv"),
+                 enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False))
+    if init and m.encoder == "resnet18" and not cfg.get("no_pretrained", False):
+        m.backbone.load_imagenet()
+        print("encoder resnet18: pesos da ImageNet carregados")
+    return m
