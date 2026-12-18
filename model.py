@@ -189,10 +189,10 @@ class WKANDown(nn.Module):
 
 
 class WKANUp(nn.Module):
-    def __init__(self, cin, cout, skip, depth, use_wavelet, use_kan, wave=WAVE, cga=False, **kan):
+    def __init__(self, cin, cout, skip, depth, use_wavelet, use_kan, wave=WAVE, cga=False, ag=False, **kan):
         super().__init__()
         self.up = ConvIWT(cin, cout, use_wavelet, wave)
-        self.gate = CGA(skip) if cga else None
+        self.gate = CGA(skip) if cga else (AttnGate(skip, cout) if ag else None)
         self.fuse = nn.Conv2d(cout + skip, cout, 1)
         self.blocks = blocks(cout, depth, use_kan, **kan)
     def forward(self, x, skip):
@@ -241,11 +241,26 @@ class CGA(nn.Module):
         return torch.sigmoid(self.psi(torch.cat(cross, 1))) * x
 
 
+class AttnGate(nn.Module):
+    """Attention gate aditivo (Attention U-Net, Oktay et al., 2018) num skip. x = skip do encoder,
+    g = feature do decoder já na resolução do skip (saída do up). alpha = sigmoid(psi(ReLU(Wx x + Wg g))),
+    um mapa espacial 1 canal, e a saída é alpha * x."""
+    def __init__(self, cx, cg):
+        super().__init__()
+        ci = max(cx // 2, 8)
+        self.wx = nn.Conv2d(cx, ci, 1, bias=False)
+        self.wg = nn.Conv2d(cg, ci, 1)
+        self.psi = nn.Conv2d(ci, 1, 1)
+
+    def forward(self, x, g):
+        return torch.sigmoid(self.psi(F.relu(self.wx(x) + self.wg(g)))) * x
+
+
 class UpBlock(nn.Module):                  # ConvTranspose (ou ConvIWT) -> [CGA no skip] -> concat skip [+ guia] -> ConvBlock
-    def __init__(self, cin, cout, skip, bn=False, cga=False, iwt=False, wave=WAVE, guide=False):
+    def __init__(self, cin, cout, skip, bn=False, cga=False, iwt=False, wave=WAVE, guide=False, ag=False):
         super().__init__()
         self.up = ConvIWT(cin, cout, True, wave) if iwt else nn.ConvTranspose2d(cin, cout, 2, stride=2)
-        self.gate = CGA(skip) if cga else None
+        self.gate = CGA(skip) if cga else (AttnGate(skip, cout) if ag else None)
         self.conv = ConvBlock(cout + skip + int(guide), cout, bn)     # guide: +1 canal (máscara do nível anterior)
     def forward(self, x, skip, g=None):
         u = self.up(x)
@@ -349,11 +364,15 @@ def make_encoder(encoder):
 class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
                  grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
-                 encoder="conv", enc_dwt=False, dec_iwt=False, deep_sup=False, ds_guide=False, lab_enc1=False):
+                 encoder="conv", enc_dwt=False, dec_iwt=False, deep_sup=False, ds_guide=False, lab_enc1=False,
+                 attn_gates=False, rev_attn=False):
         super().__init__()
         self.lab_enc1 = lab_enc1                           # entrada de 6 canais: RGB + Lab só no enc1
         assert not ds_guide or deep_sup, "ds_guide exige deep_sup"
         self.deep_sup, self.ds_guide = deep_sup, ds_guide
+        assert not (cga and attn_gates), "cga e attn_gates usam o mesmo lugar (skips)"
+        assert not (rev_attn and deep_sup), "rev_attn já tem a sua supervisão profunda"
+        self.rev_attn = rev_attn
         assert not enc_dwt or encoder in ("resnet18", "resnet34"), "enc_dwt exige encoder resnet18/34"
         kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
@@ -370,9 +389,10 @@ class WKANUNet(nn.Module):
         self.attn = (nn.Sequential(*[GlobalAttnBlock(8 * C) for _ in range(attn_depth)])
                      if attn_depth > 0 else nn.Identity())                            # contexto global
         # cga: portões nos skips H/8, H/4 e H/2; o skip de resolução cheia fica sem portão (como no artigo)
-        self.up1 = WKANUp(8 * C, 4 * C, 4 * C, 1, use_wavelet, use_kan, wave, cga, **kan)  # H/8, 4C
-        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn, cga, dec_iwt, wave, ds_guide)  # H/4
-        self.dec2 = UpBlock(2 * C, C, c2, bn, cga, dec_iwt, wave, ds_guide)         # H/2
+        # attn_gates: attention gates (Oktay) nos mesmos skips da CGA
+        self.up1 = WKANUp(8 * C, 4 * C, 4 * C, 1, use_wavelet, use_kan, wave, cga, attn_gates, **kan)  # H/8, 4C
+        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn, cga, dec_iwt, wave, ds_guide, attn_gates)  # H/4
+        self.dec2 = UpBlock(2 * C, C, c2, bn, cga, dec_iwt, wave, ds_guide, attn_gates)         # H/2
         self.dec1 = UpBlock(C, C, C, bn, False, dec_iwt, wave, ds_guide)            # H
         self.head = nn.Conv2d(C, out_ch, 1)                # logits (sem sigmoid)
         if enc_dwt:                                        # por último, p/ não mudar a init do resto da rede
@@ -381,6 +401,11 @@ class WKANUNet(nn.Module):
             self.aux = nn.ModuleList([nn.Conv2d(4 * C, out_ch, 1),     # H/8
                                       nn.Conv2d(2 * C, out_ch, 1),     # H/4
                                       nn.Conv2d(C, out_ch, 1)])        # H/2
+        if rev_attn:   # atenção reversa (PraNet): mapa grosseiro em H/8, refinado por resíduos em H/4, H/2 e H
+            self.ra_coarse = nn.Conv2d(4 * C, out_ch, 1)
+            rb = lambda c, last=True: nn.Sequential(nn.Conv2d(c, c, 3, padding=1), nn.ReLU(inplace=True),
+                                                    *([nn.Conv2d(c, out_ch, 1)] if last else []))
+            self.ra = nn.ModuleList([rb(2 * C), rb(C), rb(C, last=False)])   # no nível H o 1x1 final é o head
 
     def forward(self, x):
         x1 = self.enc1(x)
@@ -394,6 +419,8 @@ class WKANUNet(nn.Module):
             x4 = self.down1(x3)
             x5 = self.down2(x4)
         x5 = self.attn(x5)
+        if self.rev_attn:
+            return self._forward_ra(x5, x4, x3, x2, x1)
         if not self.deep_sup:
             d = self.up1(x5, x4)
             d = self.dec3(d, x3)
@@ -409,6 +436,16 @@ class WKANUNet(nn.Module):
         d = self.dec1(d, x1, guide(a2))
         out = self.head(d)
         return [out, a2, a4, a8] if self.training else out       # avaliação: só o logit principal
+
+    def _forward_ra(self, x5, x4, x3, x2, x1):
+        """Atenção reversa: em cada nível, p = up(p_anterior) + R(d * (1 - sigmoid(up(p_anterior)))). O peso
+        1 - sigmoid destaca o que o mapa anterior ainda não marcou com confiança (fundo e borda)."""
+        up = lambda p, ref: F.interpolate(p, size=ref.shape[-2:], mode="bilinear", align_corners=False)
+        d = self.up1(x5, x4);  p8 = self.ra_coarse(d)
+        d = self.dec3(d, x3);  q = up(p8, d); p4 = q + self.ra[0](d * (1 - torch.sigmoid(q)))
+        d = self.dec2(d, x2);  q = up(p4, d); p2 = q + self.ra[1](d * (1 - torch.sigmoid(q)))
+        d = self.dec1(d, x1);  q = up(p2, d); out = q + self.head(self.ra[2](d * (1 - torch.sigmoid(q))))
+        return [out, p2, p4, p8] if self.training else out
 
 
 VARIANTS = {"unet": (False, False), "kanunet": (False, True),
@@ -426,7 +463,8 @@ def build_model(cfg, init=False):
                  cga=cfg.get("cga", False), encoder=cfg.get("encoder", "conv"),
                  enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False),
                  deep_sup=cfg.get("deep_sup", False), ds_guide=cfg.get("ds_guide", False),
-                 lab_enc1=cfg.get("lab_enc1", False))
+                 lab_enc1=cfg.get("lab_enc1", False), attn_gates=cfg.get("attn_gates", False),
+                 rev_attn=cfg.get("rev_attn", False))
     if init and m.encoder != "conv" and not cfg.get("no_pretrained", False):
         m.backbone.load_imagenet()
         print(f"encoder {m.encoder}: pesos da ImageNet carregados")

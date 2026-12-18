@@ -83,6 +83,9 @@ def main():
     a.add_argument("--bn", action="store_true", help="BatchNorm nos ConvBlocks")
     a.add_argument("--attn", type=int, default=0, help="nº de blocos de self-attention no gargalo")
     a.add_argument("--cga", action="store_true", help="Cross-Gated Attention (sem Mamba) nos skips H/8, H/4, H/2")
+    a.add_argument("--attn-gates", action="store_true", help="attention gates (Attention U-Net) nos skips H/8, H/4, H/2")
+    a.add_argument("--rev-attn", action="store_true",
+                   help="atenção reversa (PraNet) no decoder; os mapas de H/2, H/4 e H/8 entram na loss com --ds-weights")
     a.add_argument("--wave", default="db4")
     a.add_argument("--encoder", default="conv",
                    help="conv = encoder do artigo; resnet18 / resnet34 = ResNet (ImageNet) até o layer3; "
@@ -113,9 +116,11 @@ def main():
     a.ds_weights = [float(w) for w in a.ds_weights.split(",")]
     assert len(a.ds_weights) == 3, "--ds-weights: três pesos (H/2, H/4, H/8)"
     assert a.contour_k % 2 == 1, "--contour-k precisa ser ímpar"
+    assert not (a.rev_attn and a.deep_sup), "--rev-attn já tem supervisão profunda própria"
+    assert not (a.attn_gates and a.cga), "--attn-gates e --cga usam os mesmos skips"
     if a.protocol == "mlu":
         assert a.img_size == 256, "--protocol mlu só em 256"
-        assert not a.deep_sup, "--deep-sup não é suportado com --protocol mlu"
+        assert not (a.deep_sup or a.rev_attn), "--deep-sup/--rev-attn não são suportados com --protocol mlu"
         assert a.contour_w == 0, "--contour-w não é suportado com --protocol mlu"
         assert not (a.lab_enc1 or a.clahe_aug), "--lab-enc1/--clahe-aug não são suportados com --protocol mlu"
         return train_mlu(a)
