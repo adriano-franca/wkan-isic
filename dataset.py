@@ -1,4 +1,4 @@
-import numpy as np, albumentations as A
+import cv2, numpy as np, torch, albumentations as A
 from albumentations.pytorch import ToTensorV2
 from torch.utils.data import Dataset
 
@@ -13,8 +13,16 @@ def shades_of_gray(img, p=6):
     return np.clip(x / (illum + 1e-6), 0, 255).astype(np.uint8)
 
 
+def lab_channels(img):
+    """Lab (cv2, a partir do RGB uint8) escalado para ~[-1, 1]: L, a, b em 0..255 -> (v - 127,5) / 127,5."""
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float32)
+    return torch.from_numpy((lab - 127.5) / 127.5).permute(2, 0, 1)
+
+
 class ISICDataset(Dataset):
-    def __init__(self, root, split, train, color_constancy=False, strong_color=False):
+    """lab=True: devolve 6 canais, RGB normalizado (ImageNet) + Lab calculado no uint8 já aumentado.
+    clahe=True: A.CLAHE(clip_limit=2.0, p=0.3) nas augmentations de treino, antes da normalização."""
+    def __init__(self, root, split, train, color_constancy=False, strong_color=False, lab=False, clahe=False):
         d = np.load(f"{root}/{split}.npz")
         self.x, self.y = d["x"], d["y"]
         # resolução maior que 256 (data_<size>): avaliação sempre contra a máscara de 256 (y256)
@@ -30,16 +38,27 @@ class ISICDataset(Dataset):
                 aug += [A.ColorJitter(0.3, 0.3, 0.3, 0.05, p=0.8), A.RandomGamma((80, 120), p=0.3)]
             else:
                 aug += [A.ColorJitter(0.2, 0.2, 0.2, 0.02, p=0.5)]
-            self.tf = A.Compose(aug + norm)
+            if clahe:
+                aug += [A.CLAHE(clip_limit=2.0, p=0.3)]
         else:
-            self.tf = A.Compose(norm)
+            aug = []
+        self.lab = lab
+        if lab:                                # augmentation em uint8 -> Lab -> normalização (pipelines separados)
+            self.aug, self.norm = (A.Compose(aug) if aug else None), A.Compose(norm)
+        else:                                  # caminho original, inalterado
+            self.tf = A.Compose(aug + norm)
 
     def __len__(self):
         return len(self.x)
 
     def __getitem__(self, i):
+        if self.lab:
+            x, y = self.x[i], (self.y_eval if self.y_eval is not None else self.y)[i]
+            if self.aug is not None:
+                o = self.aug(image=x, mask=y); x, y = o["image"], o["mask"]
+            img = torch.cat([self.norm(image=x)["image"], lab_channels(x)], 0)
+            return img, torch.from_numpy(np.ascontiguousarray(y)).unsqueeze(0).float()
         if self.y_eval is not None:                # máscara em outra resolução: fora do albumentations
-            import torch
             return self.tf(image=self.x[i])["image"], torch.from_numpy(self.y_eval[i]).unsqueeze(0).float()
         o = self.tf(image=self.x[i], mask=self.y[i])
         return o["image"], o["mask"].unsqueeze(0).float()
@@ -47,7 +66,8 @@ class ISICDataset(Dataset):
 def make_dataset(cfg, split, root=None):
     """Dataset de AVALIAÇÃO (sem augmentation) montado a partir do config.json de um run, para que
     scripts de análise usem a mesma entrada que o treino usou."""
-    return ISICDataset(root or data_dir(cfg), split, False, cfg.get("color_constancy", False))
+    return ISICDataset(root or data_dir(cfg), split, False, cfg.get("color_constancy", False),
+                       lab=cfg.get("lab_enc1", False))
 
 
 def data_dir(cfg):
