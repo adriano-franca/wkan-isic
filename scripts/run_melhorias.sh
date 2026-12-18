@@ -28,12 +28,12 @@ GERAL=$EXP/run_melhorias_geral.log
 
 # ---------------------------------------------------------------- estimativa de tempo
 # ~19 s/época em 256 com a R18; early stopping entre as épocas 50 e 130 (16 a 41 min por run).
-# Custo relativo a um run de R18 em 256: 384 ~2,3x; resnet34 ~1,3x; efficientnet_b3 ~1,6x; deep-sup ~1,1x;
+# Custo relativo a um run de R18 em 256 (medido): 384 ~2,3x; resnet34 ~1,2x; efficientnet_b3 ~1,5x; deep-sup ~1,1x;
 # contorno ~1,05x; cor ~1,0x (palpites até a primeira época de cada fase ser medida).
 n_seeds=$(wc -w <<< "$SEEDS")
 estimate () {   # runs-equivalentes de R18 em 256 para as etapas pedidas
   awk -v et="$*" -v nb="${#BEST_FLAGS[@]}" -v ns="$n_seeds" 'BEGIN {
-    c[1] = 2.3; c[2] = 1.3 + 1.6; c[3] = 2 * 1.1; c[4] = 2 * 1.05; c[5] = 3; c[6] = 1.5 * (1 + nb)
+    c[1] = 2.3; c[2] = 1.2 + 1.5; c[3] = 2 * 1.1; c[4] = 2 * 1.05; c[5] = 3; c[6] = 1.5 * (1 + nb)
     n = split(et, e, " "); for (i = 1; i <= n; i++) u += c[e[i]]; printf "%.1f", u * ns }'
 }
 
