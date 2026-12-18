@@ -5,7 +5,7 @@ from torch.utils.data import DataLoader
 from dataset import ISICDataset, ISICDatasetMLU
 from model import VARIANTS, build_model
 
-THRS = [0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6]
+THRS = [round(0.30 + 0.05 * i, 2) for i in range(11)]     # 0.30 .. 0.80 (até o run_encdwt: 0.30 .. 0.60)
 
 def seed_all(s):
     random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)

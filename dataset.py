@@ -39,6 +39,12 @@ class ISICDataset(Dataset):
         o = self.tf(image=self.x[i], mask=self.y[i])
         return o["image"], o["mask"].unsqueeze(0).float()
 
+def make_dataset(cfg, split, root=None):
+    """Dataset de AVALIAÇÃO (sem augmentation) montado a partir do config.json de um run, para que
+    scripts de análise usem a mesma entrada que o treino usou."""
+    return ISICDataset(root or cfg.get("data", "data"), split, False, cfg.get("color_constancy", False))
+
+
 class ISICDatasetMLU(Dataset):
     """Protocolo do MambaLiteUNet (loader.py, isic_loader): entrada só /255 (sem média/desvio) e,
     no treino, p=0.5 rot90(k∈{0..3}) + flip num eixo aleatório; p=0.5 rotação de randint(20, 80)
