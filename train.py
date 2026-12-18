@@ -17,6 +17,15 @@ def to_mask_size(logits, y):
 def seed_all(s):
     random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
 
+def ds_loss(out, y, kind="bce_dice", ds_weights=(0.4, 0.2, 0.1)):
+    """Loss do treino: seg_loss na saída principal; com supervisão profunda (out = [main, aux_H2, aux_H4,
+    aux_H8]) soma w_k * seg_loss dos logits auxiliares ampliados (bilinear) para o tamanho de y."""
+    if not isinstance(out, list):
+        return seg_loss(out, y, kind)
+    main, *aux = out
+    up = lambda z: F.interpolate(z, size=y.shape[-2:], mode="bilinear", align_corners=False)
+    return seg_loss(main, y, kind) + sum(w * seg_loss(up(z), y, kind) for w, z in zip(ds_weights, aux))
+
 def seg_loss(logits, y, kind="bce_dice"):
     bce = F.binary_cross_entropy_with_logits(logits, y)
     p = torch.sigmoid(logits)
@@ -71,6 +80,9 @@ def main():
     a.add_argument("--dec-iwt", action="store_true", help="IWT também nas subidas dec3, dec2 e dec1")
     a.add_argument("--img-size", type=int, default=256,
                    help="resolução de entrada; != 256 lê <data>_<size> (scripts/preprocess.py --size) e avalia nas máscaras de 256")
+    a.add_argument("--deep-sup", action="store_true", help="supervisão profunda: cabeças auxiliares em H/8, H/4 e H/2")
+    a.add_argument("--ds-guide", action="store_true", help="com --deep-sup: a máscara auxiliar de cada nível entra no seguinte")
+    a.add_argument("--ds-weights", default="0.4,0.2,0.1", help="pesos das perdas auxiliares H/2, H/4, H/8")
     a.add_argument("--loss", default="bce_dice", choices=["bce_dice", "bce_tversky"])
     a.add_argument("--ema", type=float, default=0.0, help="decay do EMA dos pesos (ex.: 0.999); 0 = desliga")
     a.add_argument("--color-constancy", action="store_true")
@@ -81,8 +93,12 @@ def main():
                    help="mlu = receita/avaliação idênticas ao MambaLiteUNet (ver train_mlu)")
     a = a.parse_args()
     assert a.encoder in ("conv", "resnet18", "resnet34") or a.encoder.startswith("timm:"), a.encoder
+    assert not a.ds_guide or a.deep_sup, "--ds-guide exige --deep-sup"
+    a.ds_weights = [float(w) for w in a.ds_weights.split(",")]
+    assert len(a.ds_weights) == 3, "--ds-weights: três pesos (H/2, H/4, H/8)"
     if a.protocol == "mlu":
         assert a.img_size == 256, "--protocol mlu só em 256"
+        assert not a.deep_sup, "--deep-sup não é suportado com --protocol mlu"
         return train_mlu(a)
 
     seed_all(a.seed)
@@ -114,7 +130,7 @@ def main():
         model.train(); t0, tot = time.time(), 0
         for x, y in tr:
             x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
-            loss = seg_loss(model(x), y, a.loss)
+            loss = ds_loss(model(x), y, a.loss, a.ds_weights)
             opt.zero_grad(set_to_none=True); loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step(); tot += loss.item(); step += 1
