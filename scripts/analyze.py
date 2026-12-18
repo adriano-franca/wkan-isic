@@ -25,23 +25,25 @@ K3 = np.ones((3, 3), np.uint8)
 # ----------------------------------------------------------------------------- predição
 @torch.no_grad()
 def predict(model, loader, dev, tta):
-    """Probabilidades (N,H,W) em uint8 (0-255). Com tta: média das 8 transformações diedrais
-    (rot90 x flip), as mesmas que o treino já usa como augmentation."""
+    """Probabilidades (N,H,W) em uint8 (0-255), na resolução da máscara do loader. Com tta: média das 8
+    transformações diedrais (rot90 x flip), as mesmas que o treino já usa como augmentation."""
+    from train import to_mask_size                     # logit -> tamanho da máscara (no-op se já for igual)
     out = []
-    for x, _ in loader:
+    for x, y in loader:
         x = x.to(dev)
+        prob = lambda z: torch.sigmoid(to_mask_size(model(z), y))
         if tta:
             p = 0
             for k in range(4):
                 for f in (False, True):
                     xt = torch.rot90(x, k, (2, 3))
                     xt = xt.flip(3) if f else xt
-                    o = torch.sigmoid(model(xt))
+                    o = prob(xt)
                     o = o.flip(3) if f else o
                     p = p + torch.rot90(o, -k, (2, 3))
             p = p / 8
         else:
-            p = torch.sigmoid(model(x))
+            p = prob(x)
         out.append((p[:, 0] * 255).round().to(torch.uint8).cpu().numpy())
     return np.concatenate(out)
 

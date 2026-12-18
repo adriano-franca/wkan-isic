@@ -4,8 +4,13 @@ mas aceita qualquer pasta de experimento com um rótulo legível (sem depender d
 
 Cada modelo é "rótulo=prefixo"; as pastas analisadas são <prefixo>_s<seed> (com best.pt e config.json).
 
+As probabilidades vêm do cache do eval_extra.py (<cache>/<run>/{val,test}[_tta].npy), calculadas só se faltarem.
+Com --thr val, o limiar de cada run (e de cada ensemble) é escolhido na validação com a grade de train.THRS
+(0,30 a 0,80) e todas as métricas, mosaicos e comparações usam esse limiar; o padrão é 0,5.
+
 Uso (da raiz do projeto):
     python -m scripts.analyze_exps --tta                          # os últimos experimentos (DEFAULT abaixo)
+    python -m scripts.analyze_exps --tta --thr val                # limiar escolhido na validação
     python -m scripts.analyze_exps --model "A=experiments/run_x/wunet" --model "B=experiments/run_y/unet" --tta
 
 O primeiro modelo é a referência das comparações pareadas (ou use --ref).
@@ -18,10 +23,7 @@ Saídas em <out>/:
 import argparse, csv, json, re
 from pathlib import Path
 import numpy as np, cv2, torch
-from torch.utils.data import DataLoader
-from dataset import ISICDataset
-from model import build_model
-from scripts.analyze import (predict, metrics, postprocess, image_features, failure_type, mosaic,
+from scripts.analyze import (metrics, postprocess, image_features, failure_type, mosaic,
                              load_names, bootstrap_diff, spearman, SPLIT_DIR)
 
 DEFAULT = ["R18+IWT=experiments/run_encoder/wunet_r18",
@@ -66,13 +68,18 @@ def main():
     a.add_argument("--bad", type=float, default=0.8, help="dice abaixo disso conta como falha")
     a.add_argument("--worst", type=int, default=24); a.add_argument("--bs", type=int, default=16)
     a.add_argument("--out", default="experiments/analysis_exps")
+    a.add_argument("--thr", default="0.5", help='"0.5" (ou outro valor fixo) ou "val" (escolhido na validação)')
+    a.add_argument("--cache", default="experiments/cache_probs")
     a = a.parse_args()
+    from scripts.eval_extra import probs, pick           # import aqui: o eval_extra importa este módulo
+    Yv = np.load(f"{a.data}/val.npz")["y"].astype(bool)
+    def thr_for(run, tta):                               # limiar do run: fixo ou escolhido na validação
+        return pick(probs(run, "val", tta, a), Yv)[0] if a.thr == "val" else float(a.thr)
 
     models = [m.split("=", 1) for m in (a.model or DEFAULT)]
     labels = [l for l, _ in models]
     ref = a.ref or labels[0]
     assert ref in labels, f"--ref {ref} não está entre {labels}"
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
     out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
     npz = np.load(f"{a.data}/{a.split}.npz"); X, Y = npz["x"], npz["y"].astype(np.uint8)
     Yb = Y.astype(bool); N = len(X)
@@ -89,34 +96,31 @@ def main():
             run = Path(f"{prefix}_s{s}")
             if not (run / "best.pt").exists():
                 print(f"[pulando] {run}/best.pt não existe"); continue
-            cfg = json.load(open(run / "config.json"))
-            model = build_model(cfg).to(dev)
-            model.load_state_dict(torch.load(run / "best.pt", map_location=dev, weights_only=True)); model.eval()
-            loader = DataLoader(ISICDataset(a.data, a.split, False, cfg.get("color_constancy", False)),
-                                a.bs, shuffle=False, num_workers=2)
-            print(f"{label} seed {s}: predizendo{' (+TTA)' if a.tta else ''}...")
-            P = predict(model, loader, dev, tta=False)
-            B = P > 127                                          # limiar 0.5
+            print(f"{label} seed {s}{' (+TTA)' if a.tta else ''}...")
+            P = probs(run, a.split, False, a); t = thr_for(run, False)
+            B = P > t * 255
             r = dict(base=[metrics(B[i].astype(np.uint8), Y[i]) for i in range(N)],
                      pp=dice_fast(np.stack([postprocess(B[i].astype(np.uint8)) for i in range(N)]).astype(bool), Yb),
                      sweep={t: dice_fast(P > round(t * 255 - 0.5), Yb).mean() for t in THRS},
-                     glob=global_metrics(B, Yb))
+                     glob=global_metrics(B, Yb), thr=t)
             r["dice"] = np.array([x["dice"] for x in r["base"]])
-            e = ENS.setdefault(label, dict(n=0, p=np.zeros(P.shape, np.uint16), t=np.zeros(P.shape, np.uint16)))
+            e = ENS.setdefault(label, dict(n=0, p=np.zeros(P.shape, np.uint16), t=np.zeros(P.shape, np.uint16),
+                                           vp=np.zeros(Yv.shape, np.uint16), vt=np.zeros(Yv.shape, np.uint16)))
             e["n"] += 1; e["p"] += P
+            if a.thr == "val": e["vp"] += probs(run, "val", False, a)
             if a.tta:
-                Pt = predict(model, loader, dev, tta=True)
-                r["tta"] = dice_fast(Pt > 127, Yb); r["tta_glob"] = global_metrics(Pt > 127, Yb)
+                Pt = probs(run, a.split, True, a); tt = thr_for(run, True)
+                r["tta"] = dice_fast(Pt > tt * 255, Yb); r["tta_glob"] = global_metrics(Pt > tt * 255, Yb)
                 e["t"] += Pt
+                if a.thr == "val": e["vt"] += probs(run, "val", True, a)
             rj = run / "result.json"
             if rj.exists() and a.split == "test":
-                want, got = json.load(open(rj))["test_dice"], r["dice"].mean()
+                want, got = json.load(open(rj))["test_dice"], dice_fast(P > 127.5, Yb).mean()   # sempre a 0,5
                 checks.append(f"  {label} s{s}: result.json {want:.4f} | recalculado {got:.4f}"
                               + ("  ok" if abs(want - got) <= 2e-3 else "   <-- NÃO BATE"))
             cv2.imwrite(str(out / f"worst_{slug(label)}_s{s}.png"),
                         mosaic(X, Y, B.astype(np.uint8), r["dice"], names, np.argsort(r["dice"])[:a.worst]))
             R[label][s] = r
-            del model; torch.cuda.empty_cache()
 
     labels = [l for l in labels if R[l]]
     if not labels: raise SystemExit("nenhum checkpoint encontrado")
@@ -126,9 +130,11 @@ def main():
 
     L = []
     def p(s=""): L.append(s); print(s)
-    p(f"=== {a.split} | {N} imagens | seeds {a.seeds} | média ± desvio entre seeds | limiar 0.5 ===\n")
+    lim = "limiar escolhido na validação (grade 0,30-0,80)" if a.thr == "val" else f"limiar {a.thr}"
+    p(f"=== {a.split} | {N} imagens | seeds {a.seeds} | média ± desvio entre seeds | {lim} ===\n")
     for l, pre in models:
-        if l in labels: p(f"  {l:{w}s} {pre}_s{{{','.join(map(str, R[l]))}}}")
+        if l in labels: p(f"  {l:{w}s} {pre}_s{{{','.join(map(str, R[l]))}}} | limiar "
+                          + "/".join(f"{R[l][s]['thr']:.2f}" for s in R[l]))
     if checks:
         p("\nConferência com result.json:"); [p(c) for c in checks]
 
@@ -148,11 +154,13 @@ def main():
     p("\nGanhos sem treinar (dice médio por imagem | IoU global):")
     for l in labels:
         rs = list(R[l].values()); base = np.mean([r["dice"].mean() for r in rs]) * 100
-        e = ENS[l]; Ep = (e["p"] / e["n"]) > 127
+        e = ENS[l]
+        ens_t = lambda v: pick(v / e["n"], Yv)[0] if a.thr == "val" else float(a.thr)
+        Ep = (e["p"] / e["n"]) > ens_t(e["vp"]) * 255
         line = (f"  {l:{w}s} single {base:.2f} | maior componente {np.mean([r['pp'].mean() for r in rs]) * 100 - base:+.2f}"
                 f" | ensemble {e['n']} seeds {dice_fast(Ep, Yb).mean() * 100:.2f} (IoU glob {global_metrics(Ep, Yb)['iou']:.2f})")
         if a.tta:
-            Et = (e["t"] / e["n"]) > 127
+            Et = (e["t"] / e["n"]) > ens_t(e["vt"]) * 255
             line += (f" | TTA {np.mean([r['tta'].mean() for r in rs]) * 100 - base:+.2f}"
                      f" (IoU glob {np.mean([r['tta_glob']['iou'] for r in rs]):.2f})"
                      f" | ensemble+TTA {dice_fast(Et, Yb).mean() * 100:.2f} (IoU glob {global_metrics(Et, Yb)['iou']:.2f})")
