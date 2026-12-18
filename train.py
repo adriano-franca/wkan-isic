@@ -100,6 +100,8 @@ def main():
     a.add_argument("--loss", default="bce_dice", choices=["bce_dice", "bce_tversky"])
     a.add_argument("--ema", type=float, default=0.0, help="decay do EMA dos pesos (ex.: 0.999); 0 = desliga")
     a.add_argument("--color-constancy", action="store_true")
+    a.add_argument("--lab-enc1", action="store_true", help="enc1 recebe RGB + Lab (6 canais); o backbone só o RGB")
+    a.add_argument("--clahe-aug", action="store_true", help="A.CLAHE(clip_limit=2.0, p=0.3) nas augmentations de treino")
     a.add_argument("--strong-color", action="store_true")
     a.add_argument("--no-val", action="store_true",
                    help="retreino final: sem validação, treina todas as --epochs, usa os pesos finais e limiar 0.5")
@@ -115,6 +117,7 @@ def main():
         assert a.img_size == 256, "--protocol mlu só em 256"
         assert not a.deep_sup, "--deep-sup não é suportado com --protocol mlu"
         assert a.contour_w == 0, "--contour-w não é suportado com --protocol mlu"
+        assert not (a.lab_enc1 or a.clahe_aug), "--lab-enc1/--clahe-aug não são suportados com --protocol mlu"
         return train_mlu(a)
 
     seed_all(a.seed)
@@ -124,10 +127,10 @@ def main():
     json.dump(cfg, open(out / "config.json", "w"), indent=1)
 
     cc, root = a.color_constancy, data_dir(cfg)
-    tr = DataLoader(ISICDataset(root, "train", True, cc, a.strong_color), a.bs, shuffle=True,
-                    num_workers=8, pin_memory=True, drop_last=True)
-    va = None if a.no_val else DataLoader(ISICDataset(root, "val", False, cc), 32, num_workers=2)
-    te =DataLoader(ISICDataset(root, "test", False, cc), 32, num_workers=2)
+    tr = DataLoader(ISICDataset(root, "train", True, cc, a.strong_color, a.lab_enc1, a.clahe_aug), a.bs,
+                    shuffle=True, num_workers=8, pin_memory=True, drop_last=True)
+    va = None if a.no_val else DataLoader(ISICDataset(root, "val", False, cc, lab=a.lab_enc1), 32, num_workers=2)
+    te =DataLoader(ISICDataset(root, "test", False, cc, lab=a.lab_enc1), 32, num_workers=2)
 
     model = build_model(cfg, init=True).to(dev)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6

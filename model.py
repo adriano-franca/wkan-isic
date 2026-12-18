@@ -349,14 +349,15 @@ def make_encoder(encoder):
 class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
                  grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
-                 encoder="conv", enc_dwt=False, dec_iwt=False, deep_sup=False, ds_guide=False):
+                 encoder="conv", enc_dwt=False, dec_iwt=False, deep_sup=False, ds_guide=False, lab_enc1=False):
         super().__init__()
+        self.lab_enc1 = lab_enc1                           # entrada de 6 canais: RGB + Lab só no enc1
         assert not ds_guide or deep_sup, "ds_guide exige deep_sup"
         self.deep_sup, self.ds_guide = deep_sup, ds_guide
         assert not enc_dwt or encoder in ("resnet18", "resnet34"), "enc_dwt exige encoder resnet18/34"
         kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
-        self.enc1 = ConvBlock(in_ch, C, bn)                # H,    C
+        self.enc1 = ConvBlock(in_ch + 3 * lab_enc1, C, bn) # H,    C
         self.encoder, c2 = encoder, C                      # c2: canais do skip em H/2
         if encoder != "conv":                              # a wavelet fica só na IWT do up1
             assert C == 32 and in_ch == 3, f"{encoder} exige C=32 e entrada RGB"
@@ -383,6 +384,8 @@ class WKANUNet(nn.Module):
 
     def forward(self, x):
         x1 = self.enc1(x)
+        if self.lab_enc1:                                  # o resto da rede vê só o RGB
+            x = x[:, :3]
         if self.encoder != "conv":
             x2, x3, x4, x5 = self.backbone(x)
         else:
@@ -422,7 +425,8 @@ def build_model(cfg, init=False):
                  bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE),
                  cga=cfg.get("cga", False), encoder=cfg.get("encoder", "conv"),
                  enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False),
-                 deep_sup=cfg.get("deep_sup", False), ds_guide=cfg.get("ds_guide", False))
+                 deep_sup=cfg.get("deep_sup", False), ds_guide=cfg.get("ds_guide", False),
+                 lab_enc1=cfg.get("lab_enc1", False))
     if init and m.encoder != "conv" and not cfg.get("no_pretrained", False):
         m.backbone.load_imagenet()
         print(f"encoder {m.encoder}: pesos da ImageNet carregados")
