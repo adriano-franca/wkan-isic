@@ -2,10 +2,17 @@ import argparse, copy, json, random, time
 from pathlib import Path
 import numpy as np, torch, torch.nn.functional as F
 from torch.utils.data import DataLoader
-from dataset import ISICDataset, ISICDatasetMLU
+from dataset import ISICDataset, ISICDatasetMLU, data_dir
 from model import VARIANTS, build_model
 
 THRS = [round(0.30 + 0.05 * i, 2) for i in range(11)]     # 0.30 .. 0.80 (até o run_encdwt: 0.30 .. 0.60)
+
+def to_mask_size(logits, y):
+    """Logits na resolução da máscara (bilinear), antes do limiar. Só age se as resoluções forem diferentes
+    (ex.: entrada 384 avaliada contra as máscaras de 256)."""
+    if logits.shape[-2:] != y.shape[-2:]:
+        logits = F.interpolate(logits, size=y.shape[-2:], mode="bilinear", align_corners=False)
+    return logits
 
 def seed_all(s):
     random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
@@ -26,7 +33,7 @@ def evaluate(model, loader, dev, thrs=(0.5,)):
     model.eval(); D = {t: [] for t in thrs}; I = {t: [] for t in thrs}
     for x, y in loader:
         x, y = x.to(dev), y.to(dev)
-        prob = torch.sigmoid(model(x))
+        prob = torch.sigmoid(to_mask_size(model(x), y))
         for t in thrs:
             p = (prob > t).float()
             inter = (p * y).sum((1, 2, 3)); tot = p.sum((1, 2, 3)) + y.sum((1, 2, 3))
@@ -61,6 +68,8 @@ def main():
     a.add_argument("--no-pretrained", action="store_true", help="resnet18 com inicialização aleatória (controle)")
     a.add_argument("--enc-dwt", action="store_true", help="resnet18: soma os detalhes da DWT às 4 descidas")
     a.add_argument("--dec-iwt", action="store_true", help="IWT também nas subidas dec3, dec2 e dec1")
+    a.add_argument("--img-size", type=int, default=256,
+                   help="resolução de entrada; != 256 lê <data>_<size> (scripts/preprocess.py --size) e avalia nas máscaras de 256")
     a.add_argument("--loss", default="bce_dice", choices=["bce_dice", "bce_tversky"])
     a.add_argument("--ema", type=float, default=0.0, help="decay do EMA dos pesos (ex.: 0.999); 0 = desliga")
     a.add_argument("--color-constancy", action="store_true")
@@ -71,6 +80,7 @@ def main():
                    help="mlu = receita/avaliação idênticas ao MambaLiteUNet (ver train_mlu)")
     a = a.parse_args()
     if a.protocol == "mlu":
+        assert a.img_size == 256, "--protocol mlu só em 256"
         return train_mlu(a)
 
     seed_all(a.seed)
@@ -79,11 +89,11 @@ def main():
     cfg = vars(a).copy()
     json.dump(cfg, open(out / "config.json", "w"), indent=1)
 
-    cc = a.color_constancy
-    tr = DataLoader(ISICDataset(a.data, "train", True, cc, a.strong_color), a.bs, shuffle=True,
+    cc, root = a.color_constancy, data_dir(cfg)
+    tr = DataLoader(ISICDataset(root, "train", True, cc, a.strong_color), a.bs, shuffle=True,
                     num_workers=8, pin_memory=True, drop_last=True)
-    va = None if a.no_val else DataLoader(ISICDataset(a.data, "val", False, cc), 32, num_workers=2)
-    te =DataLoader(ISICDataset(a.data, "test", False, cc), 32, num_workers=2)
+    va = None if a.no_val else DataLoader(ISICDataset(root, "val", False, cc), 32, num_workers=2)
+    te =DataLoader(ISICDataset(root, "test", False, cc), 32, num_workers=2)
 
     model = build_model(cfg, init=True).to(dev)
     n_params = sum(p.numel() for p in model.parameters()) / 1e6
@@ -147,7 +157,7 @@ def global_metrics(model, loader, dev, thr=0.5):
     model.eval(); TP = FP = FN = TN = 0; D, I = [], []
     for x, y in loader:
         x, y = x.to(dev), y.to(dev)
-        p = (torch.sigmoid(model(x)) >= thr).float(); g = (y >= 0.5).float()
+        p = (torch.sigmoid(to_mask_size(model(x), y)) >= thr).float(); g = (y >= 0.5).float()
         tp = (p * g).sum((1, 2, 3)); fp = (p * (1 - g)).sum((1, 2, 3)); fn = ((1 - p) * g).sum((1, 2, 3))
         TP += tp.sum().item(); FP += fp.sum().item(); FN += fn.sum().item()
         TN += ((1 - p) * (1 - g)).sum().item()

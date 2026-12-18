@@ -17,6 +17,8 @@ class ISICDataset(Dataset):
     def __init__(self, root, split, train, color_constancy=False, strong_color=False):
         d = np.load(f"{root}/{split}.npz")
         self.x, self.y = d["x"], d["y"]
+        # resolução maior que 256 (data_<size>): avaliação sempre contra a máscara de 256 (y256)
+        self.y_eval = d["y256"] if (not train and "y256" in d.files) else None
         if color_constancy:                    # aplicado uma vez, em treino E avaliação
             self.x = np.stack([shades_of_gray(im) for im in self.x])
         norm = [A.Normalize(), ToTensorV2()]   # média/desvio do ImageNet
@@ -36,13 +38,22 @@ class ISICDataset(Dataset):
         return len(self.x)
 
     def __getitem__(self, i):
+        if self.y_eval is not None:                # máscara em outra resolução: fora do albumentations
+            import torch
+            return self.tf(image=self.x[i])["image"], torch.from_numpy(self.y_eval[i]).unsqueeze(0).float()
         o = self.tf(image=self.x[i], mask=self.y[i])
         return o["image"], o["mask"].unsqueeze(0).float()
 
 def make_dataset(cfg, split, root=None):
     """Dataset de AVALIAÇÃO (sem augmentation) montado a partir do config.json de um run, para que
     scripts de análise usem a mesma entrada que o treino usou."""
-    return ISICDataset(root or cfg.get("data", "data"), split, False, cfg.get("color_constancy", False))
+    return ISICDataset(root or data_dir(cfg), split, False, cfg.get("color_constancy", False))
+
+
+def data_dir(cfg):
+    """Pasta dos dados do run: <data> em 256, <data>_<size> nas outras resoluções."""
+    d, s = cfg.get("data", "data"), cfg.get("img_size", 256)
+    return d if s == 256 else f"{d}_{s}"
 
 
 class ISICDatasetMLU(Dataset):
