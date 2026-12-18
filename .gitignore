@@ -6,3 +6,4 @@ data_full/
 *.pt
 experiments/
 data_mlu/
+data_384/
