@@ -17,14 +17,26 @@ def to_mask_size(logits, y):
 def seed_all(s):
     random.seed(s); np.random.seed(s); torch.manual_seed(s); torch.cuda.manual_seed_all(s)
 
-def ds_loss(out, y, kind="bce_dice", ds_weights=(0.4, 0.2, 0.1)):
+def edge(p, k):
+    """Borda suave (gradiente morfológico): dilatação - erosão, com max-pooling k x k e stride 1."""
+    return F.max_pool2d(p, k, 1, k // 2) + F.max_pool2d(-p, k, 1, k // 2)
+
+def contour_loss(logits, y, k=5):
+    """1 - Dice(edge(p), edge(y)) por imagem. Simétrico: penaliza a borda deslocada para fora e para dentro."""
+    pe, ye = edge(torch.sigmoid(logits), k), edge(y, k)
+    inter = (pe * ye).sum((1, 2, 3))
+    return (1 - (2 * inter + 1) / (pe.sum((1, 2, 3)) + ye.sum((1, 2, 3)) + 1)).mean()
+
+def ds_loss(out, y, kind="bce_dice", ds_weights=(0.4, 0.2, 0.1), contour_w=0.0, contour_k=5):
     """Loss do treino: seg_loss na saída principal; com supervisão profunda (out = [main, aux_H2, aux_H4,
-    aux_H8]) soma w_k * seg_loss dos logits auxiliares ampliados (bilinear) para o tamanho de y."""
-    if not isinstance(out, list):
-        return seg_loss(out, y, kind)
-    main, *aux = out
+    aux_H8]) soma w_k * seg_loss dos logits auxiliares ampliados (bilinear) para o tamanho de y.
+    contour_w > 0 soma contour_w * contour_loss, só na saída principal."""
+    main, aux = (out[0], out[1:]) if isinstance(out, list) else (out, [])
     up = lambda z: F.interpolate(z, size=y.shape[-2:], mode="bilinear", align_corners=False)
-    return seg_loss(main, y, kind) + sum(w * seg_loss(up(z), y, kind) for w, z in zip(ds_weights, aux))
+    loss = seg_loss(main, y, kind) + sum(w * seg_loss(up(z), y, kind) for w, z in zip(ds_weights, aux))
+    if contour_w > 0:
+        loss = loss + contour_w * contour_loss(main, y, contour_k)
+    return loss
 
 def seg_loss(logits, y, kind="bce_dice"):
     bce = F.binary_cross_entropy_with_logits(logits, y)
@@ -83,6 +95,8 @@ def main():
     a.add_argument("--deep-sup", action="store_true", help="supervisão profunda: cabeças auxiliares em H/8, H/4 e H/2")
     a.add_argument("--ds-guide", action="store_true", help="com --deep-sup: a máscara auxiliar de cada nível entra no seguinte")
     a.add_argument("--ds-weights", default="0.4,0.2,0.1", help="pesos das perdas auxiliares H/2, H/4, H/8")
+    a.add_argument("--contour-w", type=float, default=0.0, help="peso da loss de contorno simétrica (0 = desligada)")
+    a.add_argument("--contour-k", type=int, default=5, help="tamanho (ímpar) do max-pooling da borda suave")
     a.add_argument("--loss", default="bce_dice", choices=["bce_dice", "bce_tversky"])
     a.add_argument("--ema", type=float, default=0.0, help="decay do EMA dos pesos (ex.: 0.999); 0 = desliga")
     a.add_argument("--color-constancy", action="store_true")
@@ -96,9 +110,11 @@ def main():
     assert not a.ds_guide or a.deep_sup, "--ds-guide exige --deep-sup"
     a.ds_weights = [float(w) for w in a.ds_weights.split(",")]
     assert len(a.ds_weights) == 3, "--ds-weights: três pesos (H/2, H/4, H/8)"
+    assert a.contour_k % 2 == 1, "--contour-k precisa ser ímpar"
     if a.protocol == "mlu":
         assert a.img_size == 256, "--protocol mlu só em 256"
         assert not a.deep_sup, "--deep-sup não é suportado com --protocol mlu"
+        assert a.contour_w == 0, "--contour-w não é suportado com --protocol mlu"
         return train_mlu(a)
 
     seed_all(a.seed)
@@ -130,7 +146,7 @@ def main():
         model.train(); t0, tot = time.time(), 0
         for x, y in tr:
             x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
-            loss = ds_loss(model(x), y, a.loss, a.ds_weights)
+            loss = ds_loss(model(x), y, a.loss, a.ds_weights, a.contour_w, a.contour_k)
             opt.zero_grad(set_to_none=True); loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step(); tot += loss.item(); step += 1
