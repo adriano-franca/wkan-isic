@@ -241,17 +241,20 @@ class CGA(nn.Module):
         return torch.sigmoid(self.psi(torch.cat(cross, 1))) * x
 
 
-class UpBlock(nn.Module):                  # ConvTranspose (ou ConvIWT) -> [CGA no skip] -> concat skip -> ConvBlock
-    def __init__(self, cin, cout, skip, bn=False, cga=False, iwt=False, wave=WAVE):
+class UpBlock(nn.Module):                  # ConvTranspose (ou ConvIWT) -> [CGA no skip] -> concat skip [+ guia] -> ConvBlock
+    def __init__(self, cin, cout, skip, bn=False, cga=False, iwt=False, wave=WAVE, guide=False):
         super().__init__()
         self.up = ConvIWT(cin, cout, True, wave) if iwt else nn.ConvTranspose2d(cin, cout, 2, stride=2)
         self.gate = CGA(skip) if cga else None
-        self.conv = ConvBlock(cout + skip, cout, bn)
-    def forward(self, x, skip):
+        self.conv = ConvBlock(cout + skip + int(guide), cout, bn)     # guide: +1 canal (máscara do nível anterior)
+    def forward(self, x, skip, g=None):
         u = self.up(x)
         if self.gate is not None:
             skip = self.gate(skip, u)
-        return self.conv(torch.cat([u, skip], 1))
+        if g is None:
+            return self.conv(torch.cat([u, skip], 1))
+        g = F.interpolate(torch.sigmoid(g), size=skip.shape[-2:], mode="bilinear", align_corners=False)
+        return self.conv(torch.cat([u, skip, g], 1))
 
 
 class DWTDetail(nn.Module):
@@ -346,8 +349,10 @@ def make_encoder(encoder):
 class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
                  grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
-                 encoder="conv", enc_dwt=False, dec_iwt=False):
+                 encoder="conv", enc_dwt=False, dec_iwt=False, deep_sup=False, ds_guide=False):
         super().__init__()
+        assert not ds_guide or deep_sup, "ds_guide exige deep_sup"
+        self.deep_sup, self.ds_guide = deep_sup, ds_guide
         assert not enc_dwt or encoder in ("resnet18", "resnet34"), "enc_dwt exige encoder resnet18/34"
         kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
@@ -365,12 +370,16 @@ class WKANUNet(nn.Module):
                      if attn_depth > 0 else nn.Identity())                            # contexto global
         # cga: portões nos skips H/8, H/4 e H/2; o skip de resolução cheia fica sem portão (como no artigo)
         self.up1 = WKANUp(8 * C, 4 * C, 4 * C, 1, use_wavelet, use_kan, wave, cga, **kan)  # H/8, 4C
-        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn, cga, dec_iwt, wave)  # H/4
-        self.dec2 = UpBlock(2 * C, C, c2, bn, cga, dec_iwt, wave)         # H/2
-        self.dec1 = UpBlock(C, C, C, bn, False, dec_iwt, wave)            # H
+        self.dec3 = UpBlock(4 * C, 2 * C, 2 * C, bn, cga, dec_iwt, wave, ds_guide)  # H/4
+        self.dec2 = UpBlock(2 * C, C, c2, bn, cga, dec_iwt, wave, ds_guide)         # H/2
+        self.dec1 = UpBlock(C, C, C, bn, False, dec_iwt, wave, ds_guide)            # H
         self.head = nn.Conv2d(C, out_ch, 1)                # logits (sem sigmoid)
         if enc_dwt:                                        # por último, p/ não mudar a init do resto da rede
             self.backbone.add_dwt(wave)
+        if deep_sup:                                       # cabeças auxiliares nas saídas de up1, dec3 e dec2
+            self.aux = nn.ModuleList([nn.Conv2d(4 * C, out_ch, 1),     # H/8
+                                      nn.Conv2d(2 * C, out_ch, 1),     # H/4
+                                      nn.Conv2d(C, out_ch, 1)])        # H/2
 
     def forward(self, x):
         x1 = self.enc1(x)
@@ -382,11 +391,21 @@ class WKANUNet(nn.Module):
             x4 = self.down1(x3)
             x5 = self.down2(x4)
         x5 = self.attn(x5)
-        d = self.up1(x5, x4)
-        d = self.dec3(d, x3)
-        d = self.dec2(d, x2)
-        d = self.dec1(d, x1)
-        return self.head(d)
+        if not self.deep_sup:
+            d = self.up1(x5, x4)
+            d = self.dec3(d, x3)
+            d = self.dec2(d, x2)
+            d = self.dec1(d, x1)
+            return self.head(d)
+        # supervisão profunda: logits auxiliares em H/8, H/4 e H/2; com ds_guide cada um guia o nível seguinte
+        aux = lambda i, d: self.aux[i](d) if (self.training or self.ds_guide) else None
+        guide = lambda a: a if self.ds_guide else None
+        d = self.up1(x5, x4);                 a8 = aux(0, d)
+        d = self.dec3(d, x3, guide(a8));      a4 = aux(1, d)
+        d = self.dec2(d, x2, guide(a4));      a2 = aux(2, d)
+        d = self.dec1(d, x1, guide(a2))
+        out = self.head(d)
+        return [out, a2, a4, a8] if self.training else out       # avaliação: só o logit principal
 
 
 VARIANTS = {"unet": (False, False), "kanunet": (False, True),
@@ -402,7 +421,8 @@ def build_model(cfg, init=False):
                  grid_size=cfg.get("grid_size", 5), grid_range=(-g, g),
                  bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE),
                  cga=cfg.get("cga", False), encoder=cfg.get("encoder", "conv"),
-                 enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False))
+                 enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False),
+                 deep_sup=cfg.get("deep_sup", False), ds_guide=cfg.get("ds_guide", False))
     if init and m.encoder != "conv" and not cfg.get("no_pretrained", False):
         m.backbone.load_imagenet()
         print(f"encoder {m.encoder}: pesos da ImageNet carregados")
