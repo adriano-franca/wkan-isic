@@ -63,10 +63,11 @@ def main():
     a.add_argument("--attn", type=int, default=0, help="nº de blocos de self-attention no gargalo")
     a.add_argument("--cga", action="store_true", help="Cross-Gated Attention (sem Mamba) nos skips H/8, H/4, H/2")
     a.add_argument("--wave", default="db4")
-    a.add_argument("--encoder", default="conv", choices=["conv", "resnet18"],
-                   help="conv = encoder do artigo; resnet18 = ResNet-18 (ImageNet) até o layer3")
-    a.add_argument("--no-pretrained", action="store_true", help="resnet18 com inicialização aleatória (controle)")
-    a.add_argument("--enc-dwt", action="store_true", help="resnet18: soma os detalhes da DWT às 4 descidas")
+    a.add_argument("--encoder", default="conv",
+                   help="conv = encoder do artigo; resnet18 / resnet34 = ResNet (ImageNet) até o layer3; "
+                        "timm:<nome> = encoder do timm (ex.: timm:efficientnet_b3), strides 2-16 + 1x1")
+    a.add_argument("--no-pretrained", action="store_true", help="encoder pré-treinado com inicialização aleatória (controle)")
+    a.add_argument("--enc-dwt", action="store_true", help="resnet18/34: soma os detalhes da DWT às 4 descidas")
     a.add_argument("--dec-iwt", action="store_true", help="IWT também nas subidas dec3, dec2 e dec1")
     a.add_argument("--img-size", type=int, default=256,
                    help="resolução de entrada; != 256 lê <data>_<size> (scripts/preprocess.py --size) e avalia nas máscaras de 256")
@@ -79,6 +80,7 @@ def main():
     a.add_argument("--protocol", default="ours", choices=["ours", "mlu"],
                    help="mlu = receita/avaliação idênticas ao MambaLiteUNet (ver train_mlu)")
     a = a.parse_args()
+    assert a.encoder in ("conv", "resnet18", "resnet34") or a.encoder.startswith("timm:"), a.encoder
     if a.protocol == "mlu":
         assert a.img_size == 256, "--protocol mlu só em 256"
         return train_mlu(a)

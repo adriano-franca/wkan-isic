@@ -268,12 +268,14 @@ class DWTDetail(nn.Module):
 
 
 class ResNet18Encoder(nn.Module):
-    """ResNet-18 até o layer3 no lugar de enc2, enc3, down1 e down2. Devolve os mapas em
-    H/2 (64 canais), H/4 (64), H/8 (128) e H/16 (256). Espera entrada com a normalização da ImageNet."""
-    def __init__(self):
+    """ResNet-18/34 até o layer3 no lugar de enc2, enc3, down1 e down2. Devolve os mapas em
+    H/2 (64 canais), H/4 (64), H/8 (128) e H/16 (256), iguais nas duas profundidades.
+    Espera entrada com a normalização da ImageNet."""
+    def __init__(self, arch="resnet18"):
         super().__init__()
-        from torchvision.models import resnet18
-        r = resnet18(weights=None)
+        import torchvision.models as tvm
+        self.arch = arch
+        r = getattr(tvm, arch)(weights=None)
         self.conv1, self.bn1, self.relu, self.maxpool = r.conv1, r.bn1, r.relu, r.maxpool
         self.layer1, self.layer2, self.layer3 = r.layer1, r.layer2, r.layer3
         self.dwt = None
@@ -282,8 +284,9 @@ class ResNet18Encoder(nn.Module):
         self.dwt = nn.ModuleList(DWTDetail(a, b, wave) for a, b in ((3, 64), (64, 64), (64, 128), (128, 256)))
 
     def load_imagenet(self):
-        from torchvision.models import ResNet18_Weights
-        sd = ResNet18_Weights.IMAGENET1K_V1.get_state_dict(progress=False)
+        import torchvision.models as tvm
+        weights = {"resnet18": tvm.ResNet18_Weights, "resnet34": tvm.ResNet34_Weights}[self.arch]
+        sd = weights.IMAGENET1K_V1.get_state_dict(progress=False)
         res = self.load_state_dict({k: v for k, v in sd.items() if not k.startswith(("layer4", "fc"))}, strict=False)
         assert not res.unexpected_keys and all(k.startswith("dwt.") for k in res.missing_keys), res
 
@@ -299,19 +302,60 @@ class ResNet18Encoder(nn.Module):
         return x2, x3, x4, self.layer3(x4)
 
 
+class TimmEncoder(nn.Module):
+    """Encoder genérico do timm (features_only): pega as features de stride 2, 4, 8 e 16 e projeta cada uma
+    com uma conv 1x1 para os canais que o decoder espera (64, 64, 128, 256). Pesos pré-treinados só em
+    load_imagenet() (início do treino); construir o modelo para carregar um checkpoint não baixa nada."""
+    OUT = (64, 64, 128, 256)
+
+    def __init__(self, name):
+        super().__init__()
+        import timm
+        self.name = name
+        probe = timm.create_model(name, features_only=True, pretrained=False)
+        red = probe.feature_info.reduction()
+        self.idx = tuple(red.index(r) for r in (2, 4, 8, 16))
+        self.body = self._trim(timm.create_model(name, features_only=True, pretrained=False, out_indices=self.idx))
+        self.proj = nn.ModuleList(nn.Conv2d(c, o, 1) for c, o in zip(self.body.feature_info.channels(), self.OUT))
+
+    @staticmethod
+    def _trim(body):
+        """EfficientNet & cia. (EfficientNetFeatures) executam todos os estágios mesmo sem devolvê-los: corta
+        os blocos depois do último estágio usado (aqui, os de stride 32)."""
+        if hasattr(body, "_stage_out_idx") and hasattr(body, "blocks"):
+            body.blocks = body.blocks[:max(body._stage_out_idx)]
+        return body
+
+    def load_imagenet(self):
+        import timm
+        pre = self._trim(timm.create_model(self.name, features_only=True, pretrained=True, out_indices=self.idx))
+        self.body.load_state_dict(pre.state_dict())                                  # strict
+
+    def forward(self, x):
+        return tuple(p(f) for p, f in zip(self.proj, self.body(x)))
+
+
+def make_encoder(encoder):
+    if encoder in ("resnet18", "resnet34"):
+        return ResNet18Encoder(encoder)
+    if encoder.startswith("timm:"):
+        return TimmEncoder(encoder[5:])
+    raise ValueError(f"encoder desconhecido: {encoder}")
+
+
 class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
                  grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
                  encoder="conv", enc_dwt=False, dec_iwt=False):
         super().__init__()
-        assert not enc_dwt or encoder == "resnet18", "enc_dwt exige encoder resnet18"
+        assert not enc_dwt or encoder in ("resnet18", "resnet34"), "enc_dwt exige encoder resnet18/34"
         kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
         self.enc1 = ConvBlock(in_ch, C, bn)                # H,    C
         self.encoder, c2 = encoder, C                      # c2: canais do skip em H/2
-        if encoder == "resnet18":                          # a wavelet fica só na IWT do up1
-            assert C == 32 and in_ch == 3, "resnet18 exige C=32 e entrada RGB"
-            self.backbone, c2 = ResNet18Encoder(), 64
+        if encoder != "conv":                              # a wavelet fica só na IWT do up1
+            assert C == 32 and in_ch == 3, f"{encoder} exige C=32 e entrada RGB"
+            self.backbone, c2 = make_encoder(encoder), 64
         else:
             self.enc2 = ConvBlock(C, C, bn)                # H/2,  C
             self.enc3 = ConvBlock(C, 2 * C, bn)            # H/4,  2C
@@ -330,7 +374,7 @@ class WKANUNet(nn.Module):
 
     def forward(self, x):
         x1 = self.enc1(x)
-        if self.encoder == "resnet18":
+        if self.encoder != "conv":
             x2, x3, x4, x5 = self.backbone(x)
         else:
             x2 = self.enc2(self.pool(x1))
@@ -359,7 +403,7 @@ def build_model(cfg, init=False):
                  bn=cfg.get("bn", False), attn_depth=cfg.get("attn", 0), wave=cfg.get("wave", WAVE),
                  cga=cfg.get("cga", False), encoder=cfg.get("encoder", "conv"),
                  enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False))
-    if init and m.encoder == "resnet18" and not cfg.get("no_pretrained", False):
+    if init and m.encoder != "conv" and not cfg.get("no_pretrained", False):
         m.backbone.load_imagenet()
-        print("encoder resnet18: pesos da ImageNet carregados")
+        print(f"encoder {m.encoder}: pesos da ImageNet carregados")
     return m
