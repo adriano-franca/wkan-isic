@@ -86,6 +86,9 @@ def main():
     a.add_argument("--attn-gates", action="store_true", help="attention gates (Attention U-Net) nos skips H/8, H/4, H/2")
     a.add_argument("--rev-attn", action="store_true",
                    help="atenção reversa (PraNet) no decoder; os mapas de H/2, H/4 e H/8 entram na loss com --ds-weights")
+    a.add_argument("--dwt-space", default="rgb", choices=["rgb", "lab", "hvi"],
+                   help="espaço de cor da imagem de entrada; lab/hvi: convertida antes da rede, então o enc1 e as "
+                        "descidas com DWT (WPatchEmbed) trabalham sobre CIELAB/HVI. rgb = comportamento original")
     a.add_argument("--wave", default="db4")
     a.add_argument("--encoder", default="conv",
                    help="conv = encoder do artigo; resnet18 / resnet34 = ResNet (ImageNet) até o layer3; "
@@ -123,6 +126,7 @@ def main():
         assert not (a.deep_sup or a.rev_attn), "--deep-sup/--rev-attn não são suportados com --protocol mlu"
         assert a.contour_w == 0, "--contour-w não é suportado com --protocol mlu"
         assert not (a.lab_enc1 or a.clahe_aug), "--lab-enc1/--clahe-aug não são suportados com --protocol mlu"
+        assert a.dwt_space == "rgb", "--dwt-space não é suportado com --protocol mlu"
         return train_mlu(a)
 
     seed_all(a.seed)

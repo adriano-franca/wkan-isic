@@ -3,6 +3,55 @@ import torch, torch.nn as nn, torch.nn.functional as F
 from pytorch_wavelets import DWTForward, DWTInverse
 
 WAVE, MODE = "db4", "periodization"   # 'periodization' mantém exatamente H/2 x W/2
+IMNET_MEAN, IMNET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+
+
+def rgb01(x):
+    """Desfaz a normalização da ImageNet: tensor normalizado (B,3,H,W) -> RGB em [0, 1]."""
+    m = x.new_tensor(IMNET_MEAN).view(1, 3, 1, 1); s = x.new_tensor(IMNET_STD).view(1, 3, 1, 1)
+    return (x * s + m).clamp(0, 1)
+
+
+def rgb_to_lab(r):
+    """sRGB [0, 1] -> CIELAB (D65), escalado para ~[-1, 1]: (L/50 - 1, a/110, b/110)."""
+    lin = torch.where(r <= 0.04045, r / 12.92, ((r + 0.055) / 1.055).pow(2.4))
+    M = r.new_tensor([[0.4124564, 0.3575761, 0.1804375],
+                      [0.2126729, 0.7151522, 0.0721750],
+                      [0.0193339, 0.1191920, 0.9503041]])
+    xyz = torch.einsum("ij,bjhw->bihw", M, lin) / r.new_tensor([0.95047, 1.0, 1.08883]).view(1, 3, 1, 1)
+    f = torch.where(xyz > 0.008856, xyz.clamp(min=1e-8).pow(1 / 3), 7.787 * xyz + 16 / 116)
+    L, a, b = 116 * f[:, 1:2] - 16, 500 * (f[:, 0:1] - f[:, 1:2]), 200 * (f[:, 1:2] - f[:, 2:3])
+    return torch.cat([L / 50 - 1, a / 110, b / 110], 1)
+
+
+def rgb_to_hvi(r, eps=1e-6):
+    """sRGB [0, 1] -> HVI (HVI-CIDNet, Yan et al., 2025), com k = 1 fixo (sem parâmetros):
+    I = max(R,G,B), C = sin(pi*I/2), H' = C*S*cos(2*pi*h), V' = C*S*sin(2*pi*h), com h e S do HSV.
+    Saída (H', V', 2I - 1), em [-1, 1]."""
+    R, G, B = r[:, 0:1], r[:, 1:2], r[:, 2:3]
+    mx, mn = r.max(1, keepdim=True)[0], r.min(1, keepdim=True)[0]
+    d = mx - mn
+    h = torch.zeros_like(mx)
+    h = torch.where(mx == R, ((G - B) / (d + eps)) % 6, h)
+    h = torch.where(mx == G, (B - R) / (d + eps) + 2, h)
+    h = torch.where(mx == B, (R - G) / (d + eps) + 4, h)
+    h = torch.where(d > eps, h / 6, torch.zeros_like(h))
+    S = torch.where(mx > eps, d / (mx + eps), torch.zeros_like(mx))
+    C = torch.sin(torch.pi * mx / 2)
+    return torch.cat([C * S * torch.cos(2 * torch.pi * h), C * S * torch.sin(2 * torch.pi * h), 2 * mx - 1], 1)
+
+
+SPACES = {"lab": rgb_to_lab, "hvi": rgb_to_hvi}
+# média e desvio por canal no treino (600 imagens sorteadas com semente 0), fixos: cumprem o papel da
+# normalização da ImageNet no RGB, para que a entrada tenha escala parecida nos três espaços
+SPACE_STATS = {"lab": ((0.2824, 0.0952, 0.1006), (0.3131, 0.0886, 0.0932)),
+               "hvi": ((0.1986, 0.0577, 0.4237), (0.1560, 0.0692, 0.3083))}
+
+
+def to_space(x, space):
+    """Imagem normalizada (ImageNet) -> espaço `space`, padronizado pelas estatísticas fixas do treino."""
+    m, s = (x.new_tensor(v).view(1, 3, 1, 1) for v in SPACE_STATS[space])
+    return (SPACES[space](rgb01(x)) - m) / s
 
 # Todos os argumentos novos têm default = comportamento original, então checkpoints antigos
 # continuam carregando e sanity.py / bench.py funcionam sem mudança.
@@ -365,9 +414,12 @@ class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
                  grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
                  encoder="conv", enc_dwt=False, dec_iwt=False, deep_sup=False, ds_guide=False, lab_enc1=False,
-                 attn_gates=False, rev_attn=False):
+                 attn_gates=False, rev_attn=False, dwt_space="rgb"):
         super().__init__()
         self.lab_enc1 = lab_enc1                           # entrada de 6 canais: RGB + Lab só no enc1
+        assert dwt_space in ("rgb", *SPACES), dwt_space
+        assert dwt_space == "rgb" or encoder == "conv", "dwt_space só com o encoder convolucional"
+        self.dwt_space = dwt_space                         # espaço de cor da imagem de entrada (rgb = original)
         assert not ds_guide or deep_sup, "ds_guide exige deep_sup"
         self.deep_sup, self.ds_guide = deep_sup, ds_guide
         assert not (cga and attn_gates), "cga e attn_gates usam o mesmo lugar (skips)"
@@ -408,6 +460,8 @@ class WKANUNet(nn.Module):
             self.ra = nn.ModuleList([rb(2 * C), rb(C), rb(C, last=False)])   # no nível H o 1x1 final é o head
 
     def forward(self, x):
+        if self.dwt_space != "rgb":                        # imagem convertida antes de toda a rede (sem parâmetros)
+            x = torch.cat([to_space(x[:, :3], self.dwt_space), x[:, 3:]], 1)
         x1 = self.enc1(x)
         if self.lab_enc1:                                  # o resto da rede vê só o RGB
             x = x[:, :3]
@@ -464,7 +518,7 @@ def build_model(cfg, init=False):
                  enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False),
                  deep_sup=cfg.get("deep_sup", False), ds_guide=cfg.get("ds_guide", False),
                  lab_enc1=cfg.get("lab_enc1", False), attn_gates=cfg.get("attn_gates", False),
-                 rev_attn=cfg.get("rev_attn", False))
+                 rev_attn=cfg.get("rev_attn", False), dwt_space=cfg.get("dwt_space", "rgb"))
     if init and m.encoder != "conv" and not cfg.get("no_pretrained", False):
         m.backbone.load_imagenet()
         print(f"encoder {m.encoder}: pesos da ImageNet carregados")
