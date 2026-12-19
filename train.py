@@ -86,6 +86,10 @@ def main():
     a.add_argument("--attn-gates", action="store_true", help="attention gates (Attention U-Net) nos skips H/8, H/4, H/2")
     a.add_argument("--rev-attn", action="store_true",
                    help="atenção reversa (PraNet) no decoder; os mapas de H/2, H/4 e H/8 entram na loss com --ds-weights")
+    a.add_argument("--pad-reflect", action="store_true",
+                   help="padding por reflexão de 32 px na entrada (256 -> 320) e saída recortada de volta para 256")
+    a.add_argument("--strong-crop", action="store_true",
+                   help="Affine de treino mais forte: escala 0,6-1,4 e translação de até 20%% (tira parte da lesão do quadro)")
     a.add_argument("--wave", default="db4")
     a.add_argument("--encoder", default="conv",
                    help="conv = encoder do artigo; resnet18 / resnet34 = ResNet (ImageNet) até o layer3; "
@@ -123,6 +127,7 @@ def main():
         assert not (a.deep_sup or a.rev_attn), "--deep-sup/--rev-attn não são suportados com --protocol mlu"
         assert a.contour_w == 0, "--contour-w não é suportado com --protocol mlu"
         assert not (a.lab_enc1 or a.clahe_aug), "--lab-enc1/--clahe-aug não são suportados com --protocol mlu"
+        assert not (a.pad_reflect or a.strong_crop), "--pad-reflect/--strong-crop não são suportados com --protocol mlu"
         return train_mlu(a)
 
     seed_all(a.seed)
@@ -132,7 +137,7 @@ def main():
     json.dump(cfg, open(out / "config.json", "w"), indent=1)
 
     cc, root = a.color_constancy, data_dir(cfg)
-    tr = DataLoader(ISICDataset(root, "train", True, cc, a.strong_color, a.lab_enc1, a.clahe_aug), a.bs,
+    tr = DataLoader(ISICDataset(root, "train", True, cc, a.strong_color, a.lab_enc1, a.clahe_aug, a.strong_crop), a.bs,
                     shuffle=True, num_workers=8, pin_memory=True, drop_last=True)
     va = None if a.no_val else DataLoader(ISICDataset(root, "val", False, cc, lab=a.lab_enc1), 32, num_workers=2)
     te =DataLoader(ISICDataset(root, "test", False, cc, lab=a.lab_enc1), 32, num_workers=2)

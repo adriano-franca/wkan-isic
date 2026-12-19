@@ -365,9 +365,11 @@ class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
                  grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
                  encoder="conv", enc_dwt=False, dec_iwt=False, deep_sup=False, ds_guide=False, lab_enc1=False,
-                 attn_gates=False, rev_attn=False):
+                 attn_gates=False, rev_attn=False, pad_reflect=0):
         super().__init__()
         self.lab_enc1 = lab_enc1                           # entrada de 6 canais: RGB + Lab só no enc1
+        assert pad_reflect % 16 == 0, "pad_reflect: múltiplo de 16 (4 reduções à metade)"
+        self.pad_reflect = pad_reflect                     # pixels de padding por reflexão em cada lado
         assert not ds_guide or deep_sup, "ds_guide exige deep_sup"
         self.deep_sup, self.ds_guide = deep_sup, ds_guide
         assert not (cga and attn_gates), "cga e attn_gates usam o mesmo lugar (skips)"
@@ -408,6 +410,21 @@ class WKANUNet(nn.Module):
             self.ra = nn.ModuleList([rb(2 * C), rb(C), rb(C, last=False)])   # no nível H o 1x1 final é o head
 
     def forward(self, x):
+        """Com pad_reflect = p > 0, a imagem é estendida por reflexão (p pixels de cada lado) antes da rede, para
+        que a DWT/IWT em modo periodization e os paddings com zero não misturem lados opostos nem inventem borda,
+        e cada saída é recortada de volta para a região da imagem original."""
+        p = self.pad_reflect
+        if not p:
+            return self._forward(x)
+        H, W = x.shape[-2:]
+        out = self._forward(F.pad(x, (p, p, p, p), mode="reflect"))
+
+        def crop(t):                                       # saídas auxiliares em H/k: recorte proporcional
+            sh, sw = p * t.shape[-2] // (H + 2 * p), p * t.shape[-1] // (W + 2 * p)
+            return t[..., sh:t.shape[-2] - sh, sw:t.shape[-1] - sw]
+        return [crop(t) for t in out] if isinstance(out, list) else crop(out)
+
+    def _forward(self, x):
         x1 = self.enc1(x)
         if self.lab_enc1:                                  # o resto da rede vê só o RGB
             x = x[:, :3]
@@ -464,7 +481,7 @@ def build_model(cfg, init=False):
                  enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False),
                  deep_sup=cfg.get("deep_sup", False), ds_guide=cfg.get("ds_guide", False),
                  lab_enc1=cfg.get("lab_enc1", False), attn_gates=cfg.get("attn_gates", False),
-                 rev_attn=cfg.get("rev_attn", False))
+                 rev_attn=cfg.get("rev_attn", False), pad_reflect=32 if cfg.get("pad_reflect", False) else 0)
     if init and m.encoder != "conv" and not cfg.get("no_pretrained", False):
         m.backbone.load_imagenet()
         print(f"encoder {m.encoder}: pesos da ImageNet carregados")

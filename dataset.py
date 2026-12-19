@@ -22,7 +22,8 @@ def lab_channels(img):
 class ISICDataset(Dataset):
     """lab=True: devolve 6 canais, RGB normalizado (ImageNet) + Lab calculado no uint8 já aumentado.
     clahe=True: A.CLAHE(clip_limit=2.0, p=0.3) nas augmentations de treino, antes da normalização."""
-    def __init__(self, root, split, train, color_constancy=False, strong_color=False, lab=False, clahe=False):
+    def __init__(self, root, split, train, color_constancy=False, strong_color=False, lab=False, clahe=False,
+                 strong_crop=False):
         d = np.load(f"{root}/{split}.npz")
         self.x, self.y = d["x"], d["y"]
         # resolução maior que 256 (data_<size>): avaliação sempre contra a máscara de 256 (y256)
@@ -32,7 +33,9 @@ class ISICDataset(Dataset):
         norm = [A.Normalize(), ToTensorV2()]   # média/desvio do ImageNet
         if train:
             aug = [A.HorizontalFlip(p=0.5), A.VerticalFlip(p=0.5), A.RandomRotate90(p=0.5),
-                   A.Affine(scale=(0.85, 1.15), translate_percent=(-0.05, 0.05),
+                   # strong_crop: recorte/zoom mais forte, que tira parte da lesão do quadro em parte das amostras
+                   A.Affine(scale=(0.6, 1.4) if strong_crop else (0.85, 1.15),
+                            translate_percent=(-0.2, 0.2) if strong_crop else (-0.05, 0.05),
                             rotate=(-30, 30), p=0.5)]
             if strong_color:
                 aug += [A.ColorJitter(0.3, 0.3, 0.3, 0.05, p=0.8), A.RandomGamma((80, 120), p=0.3)]
