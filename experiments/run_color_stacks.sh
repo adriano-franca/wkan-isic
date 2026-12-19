@@ -1,0 +1,42 @@
+#!/bin/bash
+# Experimento color-stacks: WKAN-UNet + 9 canais de cor fixos (Multinex) na entrada, 3 sementes, mesma receita
+# da WKAN-UNet base do artigo (batch 32). Depois: limiar escolhido na validação (eval_extra) e Dice por subgrupo
+# (quartil de ΔE, contato com a borda, área) + IC pareado contra a base (analyze_exps --thr val).
+#
+# Uso (na raiz de um checkout da branch color-stacks): bash experiments/run_color_stacks.sh
+# Variáveis: E (pasta com os runs e a saída), PY, SEEDS. Runs com result.json são pulados.
+set -u
+cd "$(dirname "$0")/.." || exit 1
+PY=${PY:-$HOME/.conda/envs/wkan_eval/bin/python}
+E=${E:-/home/adriano/mestrado/tapi/trabalho-final/wkan-isic/experiments}
+SEEDS=${SEEDS:-"0 1 2"}
+NAME=color_stacks
+OUT=$E/run_$NAME
+BASE=$E/run_artigo/wkanunet                     # WKAN-UNet base do artigo (batch 32, 3 sementes)
+mkdir -p "$OUT"
+log() { echo "[$(date '+%F %T')] $*" | tee -a "$E/run_melhorias_geral.log"; }
+
+train() {  # tag flags...
+  local t=$1; shift
+  for s in $SEEDS; do
+    local d=$OUT/wkanunet${t}_s$s
+    [ -f "$d/result.json" ] && { log "pula $d"; continue; }
+    for try in 1 2 3; do
+      log "início run_$NAME/wkanunet${t}_s$s (tentativa $try)"
+      "$PY" train.py --data data --variant wkanunet --bs 32 --out "$OUT" --tag "$t" --seed "$s" "$@" \
+        > "$OUT/wkanunet${t}_s$s.log" 2>&1 < /dev/null
+      [ -f "$d/result.json" ] && { log "fim run_$NAME/wkanunet${t}_s$s"; break; }
+    done
+  done
+}
+
+log "$NAME: código em $(git log -1 --format='%h %s')"
+train _cs --color-stacks
+
+MODELS=(--model "WKAN-UNet=$BASE" --model "WKAN-UNet + color stacks=$OUT/wkanunet_cs")
+log "$NAME: avaliação"
+PYTHONPATH=. "$PY" scripts/eval_extra.py --no-tta --cache "$E/cache_probs" --out "$E/eval_$NAME" "${MODELS[@]}" \
+  --ensemble "E color stacks=$OUT/wkanunet_cs" > "$E/eval_$NAME.log" 2>&1 < /dev/null
+PYTHONPATH=. "$PY" scripts/analyze_exps.py --thr val --cache "$E/cache_probs" --out "$E/analysis_$NAME" "${MODELS[@]}" \
+  > "$E/analysis_$NAME.log" 2>&1 < /dev/null
+log "$NAME: concluído ($E/eval_$NAME/summary.md, $E/analysis_$NAME/summary.txt)"

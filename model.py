@@ -3,6 +3,29 @@ import torch, torch.nn as nn, torch.nn.functional as F
 from pytorch_wavelets import DWTForward, DWTInverse
 
 WAVE, MODE = "db4", "periodization"   # 'periodization' mantém exatamente H/2 x W/2
+IMNET_MEAN, IMNET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
+
+
+def rgb01(x):
+    """Desfaz a normalização da ImageNet: tensor normalizado (B,3,H,W) -> RGB em [0, 1]."""
+    m = x.new_tensor(IMNET_MEAN).view(1, 3, 1, 1); s = x.new_tensor(IMNET_STD).view(1, 3, 1, 1)
+    return (x * s + m).clamp(0, 1)
+
+
+def color_stack_channels(r, eps=1e-6):
+    """Nove canais de cor fixos (sem parâmetros), inspirados no Multinex, todos em [0, 1]:
+    luminância Rec.709, máximo de RGB (V do HSV), luminosidade HSL, norma L2 / sqrt(3), Cb e Cr (BT.709,
+    deslocados para [0, 1]), cromaticidades r e g, e saturação do HSV. r: RGB em [0, 1], (B,3,H,W)."""
+    R, G, B = r[:, 0:1], r[:, 1:2], r[:, 2:3]
+    Y = 0.2126 * R + 0.7152 * G + 0.0722 * B
+    mx, mn = r.max(1, keepdim=True)[0], r.min(1, keepdim=True)[0]
+    s = R + G + B
+    chans = [Y, mx, (mx + mn) / 2, r.pow(2).sum(1, keepdim=True).sqrt() / 3 ** 0.5,
+             (B - Y) / 1.8556 + 0.5, (R - Y) / 1.5748 + 0.5,
+             torch.where(s > eps, R / (s + eps), torch.full_like(s, 1 / 3)),
+             torch.where(s > eps, G / (s + eps), torch.full_like(s, 1 / 3)),
+             torch.where(mx > eps, (mx - mn) / (mx + eps), torch.zeros_like(mx))]
+    return torch.cat(chans, 1).clamp(0, 1)
 
 # Todos os argumentos novos têm default = comportamento original, então checkpoints antigos
 # continuam carregando e sanity.py / bench.py funcionam sem mudança.
@@ -365,9 +388,10 @@ class WKANUNet(nn.Module):
     def __init__(self, in_ch=3, out_ch=1, C=32, use_wavelet=True, use_kan=True,
                  grid_size=5, grid_range=(-1.0, 1.0), bn=False, attn_depth=0, wave=WAVE, cga=False,
                  encoder="conv", enc_dwt=False, dec_iwt=False, deep_sup=False, ds_guide=False, lab_enc1=False,
-                 attn_gates=False, rev_attn=False):
+                 attn_gates=False, rev_attn=False, color_stacks=False):
         super().__init__()
         self.lab_enc1 = lab_enc1                           # entrada de 6 canais: RGB + Lab só no enc1
+        self.color_stacks = color_stacks                   # +9 canais de cor fixos, só no enc1
         assert not ds_guide or deep_sup, "ds_guide exige deep_sup"
         self.deep_sup, self.ds_guide = deep_sup, ds_guide
         assert not (cga and attn_gates), "cga e attn_gates usam o mesmo lugar (skips)"
@@ -376,7 +400,7 @@ class WKANUNet(nn.Module):
         assert not enc_dwt or encoder in ("resnet18", "resnet34"), "enc_dwt exige encoder resnet18/34"
         kan = dict(grid_size=grid_size, grid_range=tuple(grid_range))
         self.pool = nn.AvgPool2d(2)
-        self.enc1 = ConvBlock(in_ch + 3 * lab_enc1, C, bn) # H,    C
+        self.enc1 = ConvBlock(in_ch + 3 * lab_enc1 + 9 * color_stacks, C, bn)  # H, C
         self.encoder, c2 = encoder, C                      # c2: canais do skip em H/2
         if encoder != "conv":                              # a wavelet fica só na IWT do up1
             assert C == 32 and in_ch == 3, f"{encoder} exige C=32 e entrada RGB"
@@ -408,8 +432,10 @@ class WKANUNet(nn.Module):
             self.ra = nn.ModuleList([rb(2 * C), rb(C), rb(C, last=False)])   # no nível H o 1x1 final é o head
 
     def forward(self, x):
+        if self.color_stacks:                              # canais calculados do RGB, sem parâmetros
+            x = torch.cat([x, color_stack_channels(rgb01(x[:, :3]))], 1)
         x1 = self.enc1(x)
-        if self.lab_enc1:                                  # o resto da rede vê só o RGB
+        if self.lab_enc1 or self.color_stacks:             # o resto da rede vê só o RGB
             x = x[:, :3]
         if self.encoder != "conv":
             x2, x3, x4, x5 = self.backbone(x)
@@ -464,7 +490,7 @@ def build_model(cfg, init=False):
                  enc_dwt=cfg.get("enc_dwt", False), dec_iwt=cfg.get("dec_iwt", False),
                  deep_sup=cfg.get("deep_sup", False), ds_guide=cfg.get("ds_guide", False),
                  lab_enc1=cfg.get("lab_enc1", False), attn_gates=cfg.get("attn_gates", False),
-                 rev_attn=cfg.get("rev_attn", False))
+                 rev_attn=cfg.get("rev_attn", False), color_stacks=cfg.get("color_stacks", False))
     if init and m.encoder != "conv" and not cfg.get("no_pretrained", False):
         m.backbone.load_imagenet()
         print(f"encoder {m.encoder}: pesos da ImageNet carregados")
